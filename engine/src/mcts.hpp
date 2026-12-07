@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -21,11 +22,11 @@ namespace {
 constexpr int Unknown = 2, Capacity = 256;
 struct Config {
   int simulations, batch, width, keep, depth;
-  float cpuct, fpu, widening, prune;
+  float cpuct, fpu, widening, prune, neural_q_weight = 2.f;
 };
 struct Edge {
   Move move;
-  float prior = 0, total = 0, neural_q = NAN;
+  float prior = 0, raw_logit = 0, total = 0, neural_q = NAN;
   int visits = 0, child = -1;
   bool forcing = false, pruned = false;
   float q() const { return visits ? total / visits : 0; }
@@ -49,6 +50,12 @@ struct Tree {
   std::vector<Node> nodes;
   std::vector<Edge> edges;
   int done = 0, inflight = 0, base = 0;
+  int target_sims = 0;
+  float forced_playouts_k = 0.f;
+  bool pause_after_root = false;
+  bool gumbel_root = false;
+  std::vector<int> gumbel_candidates;
+  std::vector<float> gumbel_scores;
   explicit Tree(const std::string &fen)
       : board(fen), work(fen), ep(rawEp(fen)), initial(fen) {
     nodes.reserve(4096);
@@ -97,6 +104,7 @@ struct Engine {
   Config c;
   float time_fraction=-1; // Negative preserves fixed-simulation pruning.
   bool pending_loss_guard=false;
+  bool flush_pending_draws=false;
   Stats stats;
   std::vector<std::unique_ptr<Tree>> trees;
   std::vector<Job> jobs;
@@ -106,8 +114,10 @@ struct Engine {
     if (c.simulations < 1 || c.batch < 1 || c.width < 1 || c.keep < 1 ||
         c.depth < 1 || c.depth > 512 || c.cpuct <= 0 || c.fpu < 0 ||
         c.widening <= 0 || c.prune <= 0 || c.prune > 1 ||
+        c.neural_q_weight < 0 ||
         !std::isfinite(c.cpuct) || !std::isfinite(c.fpu) ||
-        !std::isfinite(c.widening) || !std::isfinite(c.prune))
+        !std::isfinite(c.widening) || !std::isfinite(c.prune) ||
+        !std::isfinite(c.neural_q_weight))
       throw std::runtime_error("Invalid native MCTS configuration");
     jobs.reserve(c.batch);
   }
@@ -147,7 +157,8 @@ struct Engine {
       e.total += value;
       auto &n = t.nodes[parents[k]];
       ++n.visits;
-      proof(t, parents[k]);
+      if (t.nodes[e.child].solved != Unknown)
+        proof(t, parents[k]);
       if (n.solved != Unknown)
         value = float(n.solved);
     }
@@ -156,7 +167,9 @@ struct Engine {
   }
   void prune(Tree &t) {
     auto &n = t.nodes[0];
-    if (n.pruned || (time_fraction>=0 ? time_fraction<c.prune : t.done < int(std::ceil(c.simulations * c.prune))))
+    const int sim_cap = t.target_sims < 0 ? 0 : (t.target_sims > 0 ? t.target_sims : c.simulations);
+    if (t.gumbel_root || t.forced_playouts_k > 0.f || n.pruned ||
+        (time_fraction>=0 ? time_fraction<c.prune : t.done < int(std::ceil(sim_cap * c.prune))))
       return;
     n.pruned = true;
     std::vector<int> rank(n.count);
@@ -184,7 +197,38 @@ struct Engine {
   }
   int select(Tree &t, int id) {
     auto &n = t.nodes[id];
-    int width = c.width + int(c.widening * std::sqrt(n.visits)), seen = 0;
+    if (id == 0 && t.gumbel_root && !t.gumbel_candidates.empty()) {
+      bool cand_safe = false;
+      for (int ei : t.gumbel_candidates) {
+        const auto &e = t.edges[ei];
+        if (!e.pruned && (e.child < 0 || t.nodes[e.child].solved != 1)) {
+          cand_safe = true;
+          break;
+        }
+      }
+      int chosen = -1;
+      int min_visits = std::numeric_limits<int>::max();
+      float best_score = -1e30f;
+      for (size_t idx = 0; idx < t.gumbel_candidates.size(); ++idx) {
+        const int ei = t.gumbel_candidates[idx];
+        const auto &e = t.edges[ei];
+        if (e.pruned || (e.child >= 0 && t.nodes[e.child].pending))
+          continue;
+        if (cand_safe && e.child >= 0 && t.nodes[e.child].solved == 1)
+          continue;
+        const float sc = idx < t.gumbel_scores.size() ? t.gumbel_scores[idx] : e.prior;
+        if (e.visits < min_visits || (e.visits == min_visits && sc > best_score)) {
+          min_visits = e.visits;
+          best_score = sc;
+          chosen = ei;
+        }
+      }
+      return chosen;
+    }
+    int width = (id == 0 && t.forced_playouts_k > 0.f)
+                    ? n.count
+                    : (c.width + int(c.widening * std::sqrt(n.visits)));
+    int seen = 0;
     bool safe = false;
     auto frontier = [&](const Edge &e, int rank) {
       return !e.pruned &&
@@ -202,8 +246,33 @@ struct Engine {
       // Pending viable children still refute the claim that only known losses
       // remain. Flush the partial inference batch instead of burning the
       // simulation budget backing up a known loss while those children wait.
-      if ((pending_loss_guard?frontier(e,r):eligible(e,r)) && (e.child < 0 || t.nodes[e.child].solved != 1))
+      if ((pending_loss_guard?frontier(e,r):eligible(e,r)) && (e.child < 0 || t.nodes[e.child].solved != 1)) {
         safe = true;
+        break;
+      }
+    }
+    if (id == 0 && t.forced_playouts_k > 0.f && n.visits > 0) {
+      int forced_ei = -1;
+      float best_deficit = 0.f;
+      const float sqrt_sum = std::sqrt(float(n.visits));
+      for (int j = 0; j < n.count; ++j) {
+        int ei = n.begin + j;
+        const auto &e = t.edges[ei];
+        if (e.pruned || (e.child >= 0 && t.nodes[e.child].pending))
+          continue;
+        if (safe && e.child >= 0 && t.nodes[e.child].solved == 1)
+          continue;
+        if (e.visits > 0) {
+          const float n_forced = std::floor(t.forced_playouts_k * e.prior * sqrt_sum);
+          const float deficit = n_forced - float(e.visits);
+          if (deficit > best_deficit) {
+            best_deficit = deficit;
+            forced_ei = ei;
+          }
+        }
+      }
+      if (forced_ei >= 0)
+        return forced_ei;
     }
     float best = -1e30f;
     int chosen = -1;
@@ -221,11 +290,13 @@ struct Engine {
         ++stats.skips;
         continue;
       }
-      // Two virtual observations from the candidate Q/WDL estimate, decaying
-      // as actual backed-up search evidence accumulates. Unsupervised actions
-      // retain ordinary WDL first-play urgency.
+      // Virtual observations from the candidate Q estimate (or direct neural
+      // Q-FPU when neural_q_weight == 0). Unsupervised actions retain WDL FPU.
       float q = std::isfinite(e.neural_q)
-                    ? (e.total + 2.f * e.neural_q) / (e.visits + 2.f)
+                    ? (c.neural_q_weight > 0.f
+                           ? (e.total + c.neural_q_weight * e.neural_q) /
+                                 (e.visits + c.neural_q_weight)
+                           : (e.visits ? e.q() : e.neural_q))
                     : (e.visits ? e.q() : std::max(-1.f, n.value - c.fpu));
       float score = q + scale * e.prior / (1 + e.visits);
       if (score > best) {
@@ -271,15 +342,74 @@ struct Engine {
       t.edges.push_back(e);
     }
   }
+  // Prepare tactical evidence in the same tree used by selection and proof
+  // backup. Edge indices survive vector growth. A reused node can already have
+  // visits, a neural policy, or a deeper proof.
+  int prepare_child(Tree &t, int edge, Board &after, bool repeated) {
+    int child = t.edges[edge].child;
+    if (child < 0) {
+      child = t.node();
+      t.edges[edge].child = child;
+    }
+    const auto &n = t.nodes[child];
+    if (!n.expanded && !n.count && n.solved == Unknown)
+      prepare(t, child, after, repeated);
+    return child;
+  }
+
+  // Resolve a forced move, immediate mate threats, and mates in two (including
+  // quiet keys). One unrefuted defense suffices to abandon each attempted proof.
+  // Only prepare() or minimax over every legal reply may set a solved value.
+  const char *probe_root(Tree &t) {
+    auto &b = t.work;
+    if (!t.nodes[0].count && !t.nodes[0].expanded)
+      prepare(t, 0, b, t.repeated);
+    if (t.nodes[0].solved != Unknown) return "proof";
+    if (t.nodes[0].count == 1) return "forced_move";
+    const int first = t.nodes[0].begin, end = first + t.nodes[0].count;
+    int viable = 0;
+    for (int edge = first; edge < end; ++edge) {
+      const Move move = t.edges[edge].move;
+      b.makeMove(move);
+      bool repeated = t.repeated || b.isRepetition(1);
+      int child = prepare_child(t, edge, b, repeated);
+      if (t.nodes[child].solved == Unknown) {
+        const int replies = t.nodes[child].begin;
+        const int limit = replies + t.nodes[child].count;
+        for (int reply = replies; reply < limit; ++reply) {
+          const Move defense = t.edges[reply].move;
+          b.makeMove(defense);
+          int leaf = prepare_child(t, reply, b, repeated || b.isRepetition(1));
+          b.unmakeMove(defense);
+          if (t.nodes[leaf].solved == Unknown || t.nodes[leaf].solved == -1) break;
+        }
+        proof(t, child);
+      }
+      b.unmakeMove(move);
+      if (t.nodes[child].solved != 1) ++viable;
+      if (t.nodes[child].solved == -1) break;
+    }
+    proof(t, 0);
+    if (t.nodes[0].solved != Unknown) return "proof";
+    return viable == 1 ? "only_defense" : nullptr;
+  }
+
   int next(int capacity, uint8_t *tokens, float *meta, int16_t *ids,
            int *counts) {
     if (!jobs.empty())
       throw std::runtime_error("Submit pending evaluations first");
     int produced = 0, stalled = 0;
     while (produced < capacity && stalled < int(trees.size())) {
-      Tree &t = *trees[cursor++ % trees.size()];
-      if (t.done + t.inflight >= c.simulations ||
-          t.nodes[0].solved != Unknown) {
+      auto &ptr = trees[cursor++ % trees.size()];
+      if (!ptr) {
+        ++stalled;
+        continue;
+      }
+      Tree &t = *ptr;
+      const int sim_cap = t.target_sims < 0 ? 0 : (t.target_sims > 0 ? t.target_sims : c.simulations);
+      if (t.done + t.inflight >= sim_cap ||
+          t.nodes[0].solved != Unknown ||
+          (t.pause_after_root && t.nodes[0].expanded)) {
         ++stalled;
         continue;
       }
@@ -295,6 +425,9 @@ struct Engine {
       } rewind{b, {}, 0};
       int ep = t.ep;
       bool repeated = t.repeated;
+      std::array<uint64_t, 513> path_hashes;
+      path_hashes[0] = b.hash();
+      bool tree_cycle = false;
       int id = 0;
       Job job{&t, 0, {}};
       job.path.reserve(c.depth);
@@ -308,6 +441,17 @@ struct Engine {
         ep = nextEp(b, m);
         b.makeMove(m);
         rewind.moves[rewind.count++] = m;
+        const uint64_t h = b.hash();
+        path_hashes[rewind.count] = h;
+        if (rewind.count >= 2 && b.halfMoveClock() >= 2) {
+          const int min_k = std::max(0, rewind.count - int(b.halfMoveClock()));
+          for (int k = rewind.count - 2; k >= min_k; k -= 2) {
+            if (path_hashes[k] == h) {
+              tree_cycle = true;
+              break;
+            }
+          }
+        }
         repeated = repeated || b.isRepetition(1);
         if (t.edges[ei].child < 0) {
           int child = t.node();
@@ -315,6 +459,8 @@ struct Engine {
         }
         job.path.push_back(ei);
         id = t.edges[ei].child;
+        if (tree_cycle)
+          break;
       }
       job.leaf = id;
       stats.depth = std::max(stats.depth, uint64_t(job.path.size()));
@@ -325,12 +471,25 @@ struct Engine {
       if (!t.nodes[id].expanded && t.nodes[id].count == 0)
         prepare(t, id, b, repeated);
       if (t.nodes[id].solved != Unknown) {
-        if (job.path.empty()) {
+        // Outstanding neural leaves carry virtual losses. Repeated backups of
+        // a known draw can otherwise consume the whole budget before the first
+        // useful evaluation (e.g. bishop underpromotion versus a winning queen).
+        if (job.path.empty() || (flush_pending_draws && t.inflight && t.nodes[id].solved == 0)) {
           ++stalled;
           continue;
         }
         ++stats.terminals;
         backup(job, t.nodes[id].solved);
+        stalled = 0;
+        continue;
+      }
+      if (tree_cycle) {
+        if (t.inflight) {
+          ++stalled;
+          continue;
+        }
+        ++stats.terminals;
+        backup(job, 0.f);
         stalled = 0;
         continue;
       }
@@ -411,7 +570,8 @@ struct Engine {
             throw std::runtime_error("Invalid candidate neural Q");
           e.neural_q = q;
         }
-        e.prior = std::exp(logits[i * Capacity + j] - maximum);
+        e.raw_logit = logits[i * Capacity + j];
+        e.prior = std::exp(e.raw_logit - maximum);
         sum += e.prior;
       }
       float total = 0;
@@ -593,6 +753,12 @@ int nc_start(void *p, int slot, const char *fen, const char *moves) {
     t.history = hist;
     t.done = 0;
     t.inflight = 0;
+    t.target_sims = 0;
+    t.forced_playouts_k = 0.f;
+    t.pause_after_root = false;
+    t.gumbel_root = false;
+    t.gumbel_candidates.clear();
+    t.gumbel_scores.clear();
     t.base = t.nodes[0].visits;
     t.nodes[0].pruned = false;
     for (int j = 0; j < t.nodes[0].count; ++j)
@@ -636,8 +802,7 @@ int nc_root_ready(void *p) {
   auto &e=*static_cast<Engine *>(p);if(e.trees.empty() || !e.trees[0])return 0;
   const auto &n=e.trees[0]->nodes[0];return n.expanded || n.solved!=Unknown;
 }
-const char *nc_result(void *p) {
-  auto &e = *static_cast<Engine *>(p);
+static const char *format_result(Engine &e, Move override_move, bool mate_proof = false) {
   std::ostringstream out;
   out << "{\"stats\":{";
   auto &s = e.stats;
@@ -676,13 +841,16 @@ const char *nc_result(void *p) {
             (x.q() == t.edges[best].q() && x.prior > t.edges[best].prior))))
         best = ei;
     }
+    Move chosen = override_move;
+    if (chosen == Move::NO_MOVE && best >= 0) chosen = t.edges[best].move;
+    const int outcome = mate_proof ? 1 : n.solved;
     out << "{\"move\":\""
-        << (best < 0 ? "0000" : uci::moveToUci(t.edges[best].move))
+        << (chosen == Move::NO_MOVE ? "0000" : uci::moveToUci(chosen))
         << "\",\"simulations\":" << n.visits
         << ",\"new_simulations\":" << t.done
         << ",\"retained_visits\":" << t.base << ",\"nodes\":" << t.nodes.size()
         << ",\"proven_value\":"
-        << (n.solved == Unknown ? "null" : std::to_string(n.solved))
+        << (outcome == Unknown ? "null" : std::to_string(outcome))
         << ",\"leaders\":[";
     std::vector<int> ranked(n.count);
     std::iota(ranked.begin(), ranked.end(), n.begin);
@@ -703,6 +871,9 @@ const char *nc_result(void *p) {
   out << "]}";
   e.text = out.str();
   return e.text.c_str();
+}
+const char *nc_result(void *p) {
+  return format_result(*static_cast<Engine *>(p), Move::NO_MOVE);
 }
 // Differential-test interface: exercise the exact same native rules/encoding as
 // search.

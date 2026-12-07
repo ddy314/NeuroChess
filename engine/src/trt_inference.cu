@@ -28,10 +28,15 @@ struct Stream {
 template<class T, bool host = false> struct Buffer {
   T *ptr = nullptr;
   explicit Buffer(size_t count) {
+    if (!count) return;
     if constexpr(host) checked(cudaMallocHost(reinterpret_cast<void **>(&ptr), count * sizeof(T)));
     else checked(cudaMalloc(reinterpret_cast<void **>(&ptr), count * sizeof(T)));
   }
-  ~Buffer() { if constexpr(host) cudaFreeHost(ptr); else cudaFree(ptr); }
+  ~Buffer() {
+    if (!ptr) return;
+    if constexpr(host) cudaFreeHost(ptr);
+    else cudaFree(ptr);
+  }
   Buffer(const Buffer &) = delete;
 };
 __device__ float sum256(float value, float *work) {
@@ -131,28 +136,127 @@ __global__ void q_prior_heads(const float *policy, const float *qvalues,
     output[row*515+514]=best!=old;
   }
 }
+// Keep the original 256-lane summation order for bitwise-stable priors.
+// Each warp owns one position. The first three reductions stay in registers.
+__device__ float row_sum(const float (&v)[8]) {
+  float even = (v[0] + v[4]) + (v[2] + v[6]);
+  float odd = (v[1] + v[5]) + (v[3] + v[7]);
+  float sum = even + odd;
+  for (int delta = 16; delta; delta >>= 1)
+    sum += __shfl_down_sync(0xffffffff, sum, delta);
+  return __shfl_sync(0xffffffff, sum, 0);
+}
+
+__global__ void search_q_prior(const float *policy, const float *q, const float *wdl,
+                               const int32_t *ids, float *output, float beta) {
+  const int row = blockIdx.x, lane = threadIdx.x;
+  float logits[8], weights[8], weighted_q[8];
+  bool legal[8];
+  float maximum = -INFINITY;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int k = row * 256 + lane + i * 32;
+    legal[i] = ids[k] >= 0;
+    logits[i] = legal[i] ? policy[k] : -INFINITY;
+    maximum = fmaxf(maximum, logits[i]);
+  }
+  for (int delta = 16; delta; delta >>= 1)
+    maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, delta));
+  maximum = __shfl_sync(0xffffffff, maximum, 0);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i)
+    weights[i] = legal[i] ? __expf(logits[i] - maximum) : 0.f;
+  const float total = row_sum(weights);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i)
+    weighted_q[i] = legal[i] ? (weights[i] / total) * q[row * 256 + lane + i * 32] : 0.f;
+  const float mean = row_sum(weighted_q);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int k = lane + i * 32;
+    output[row * 257 + k] = legal[i] ? logits[i] + beta * (q[row * 256 + k] - mean) : -1e9f;
+  }
+  if (lane == 0) {
+    const float *w = wdl + row * 3;
+    float top = fmaxf(w[0], fmaxf(w[1], w[2]));
+    float win = __expf(w[0] - top), draw = __expf(w[1] - top), loss = __expf(w[2] - top);
+    output[row * 257 + 256] = (win - loss) / ((win + draw) + loss);
+  }
+}
+
+__global__ void search_q_prior_q(const float *policy, const float *q, const float *wdl,
+                                 const int32_t *ids, float *output, float beta) {
+  const int row = blockIdx.x, lane = threadIdx.x;
+  float logits[8], weights[8], qvals[8], weighted_q[8];
+  bool legal[8];
+  float maximum = -INFINITY;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int k = row * 256 + lane + i * 32;
+    legal[i] = ids[k] >= 0;
+    logits[i] = legal[i] ? policy[k] : -INFINITY;
+    qvals[i] = legal[i] ? fminf(1.f, fmaxf(-1.f, q[k])) : NAN;
+    maximum = fmaxf(maximum, logits[i]);
+  }
+  for (int delta = 16; delta; delta >>= 1)
+    maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, delta));
+  maximum = __shfl_sync(0xffffffff, maximum, 0);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i)
+    weights[i] = legal[i] ? __expf(logits[i] - maximum) : 0.f;
+  const float total = row_sum(weights);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i)
+    weighted_q[i] = legal[i] ? (weights[i] / total) * qvals[i] : 0.f;
+  const float mean = row_sum(weighted_q);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int k = lane + i * 32;
+    output[row * 513 + k] = legal[i] ? logits[i] + beta * (qvals[i] - mean) : -1e9f;
+    output[row * 513 + 256 + k] = qvals[i];
+  }
+  if (lane == 0) {
+    const float *w = wdl + row * 3;
+    float top = fmaxf(w[0], fmaxf(w[1], w[2]));
+    float win = __expf(w[0] - top), draw = __expf(w[1] - top), loss = __expf(w[2] - top);
+    output[row * 513 + 512] = (win - loss) / ((win + draw) + loss);
+  }
+}
 struct Slot {
   int batch;
   float q_prior_beta;
+  bool compact;
+  bool return_q;
+  int stride;
   std::unique_ptr<nvinfer1::IExecutionContext> context;
-  Buffer<int32_t, true> ht, hi;
-  Buffer<float, true> hm, ho, hr;
-  Buffer<int32_t> dt, di;
-  Buffer<float> dm, policy, q, wdl, fused, raw;
+  // All three inputs are 32-bit words in one pinned transfer. TensorRT
+  // receives separate, aligned device addresses inside the same allocation.
+  Buffer<int32_t, true> host_input;
+  Buffer<int32_t> device_input;
+  Buffer<float, true> ho, hr;
+  Buffer<float> policy, q, wdl, fused, raw;
+  size_t meta_offset() const { return batch * 320; }
+  size_t input_words() const { return meta_offset() + batch * 12; }
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t executable = nullptr;
-  Slot(nvinfer1::ICudaEngine &engine, int n, float beta)
-      : batch(n), q_prior_beta(beta), context(engine.createExecutionContext()), ht(n*64), hi(n*256),
-        hm(n*12), ho(n*515), hr(n*515), dt(n*64), di(n*256), dm(n*12),
-        policy(n*256), q(n*256), wdl(n*3), fused(n*515), raw(n*515) {
+  Slot(nvinfer1::ICudaEngine &engine, int n, float beta, bool small, bool with_q)
+      : batch(n), q_prior_beta(beta), compact(small), return_q(small && with_q),
+        stride(small ? (with_q ? 513 : 257) : 515),
+#if NV_TENSORRT_MAJOR > 10 || (NV_TENSORRT_MAJOR == 10 && NV_TENSORRT_MINOR >= 1)
+        context(engine.createExecutionContext(nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED)),
+#else
+        context(engine.createExecutionContext()),
+#endif
+        host_input(n*332), device_input(n*332), ho(n*stride), hr(small ? 0 : n*515),
+        policy(n*256), q(n*256), wdl(n*3), fused(n*stride), raw(small ? 0 : n*515) {
     if(!context) throw std::runtime_error("Cannot create TensorRT context");
-    std::fill_n(ht.ptr,n*64,0); std::fill_n(hi.ptr,n*256,0); std::fill_n(hm.ptr,n*12,0.f);
+    std::fill_n(host_input.ptr,input_words(),0);
     for(auto item : {std::pair<const char *,int>{"tokens",64}, {"meta",12}, {"moves",256}}) {
       nvinfer1::Dims shape; shape.nbDims=2; shape.d[0]=n; shape.d[1]=item.second;
       if(!context->setInputShape(item.first,shape)) throw std::runtime_error("Unsupported input shape");
     }
-    for(auto item : {std::pair<const char *,void *>{"tokens",dt.ptr}, {"meta",dm.ptr},
-         {"moves",di.ptr}, {"policy",policy.ptr}, {"q",q.ptr}, {"wdl_logits",wdl.ptr}})
+    for(auto item : {std::pair<const char *,void *>{"tokens",device_input.ptr}, {"meta",device_input.ptr+meta_offset()},
+         {"moves",device_input.ptr+n*64}, {"policy",policy.ptr}, {"q",q.ptr}, {"wdl_logits",wdl.ptr}})
       if(!context->setTensorAddress(item.first,item.second)) throw std::runtime_error("Cannot bind engine tensor");
     for(auto item : {std::pair<const char *,int>{"policy",256}, {"q",256}, {"wdl_logits",3}}) {
       auto shape=context->getTensorShape(item.first);
@@ -163,15 +267,18 @@ struct Slot {
   }
   ~Slot() { if(executable) cudaGraphExecDestroy(executable); if(graph) cudaGraphDestroy(graph); }
   void enqueue(cudaStream_t stream) {
-    checked(cudaMemcpyAsync(dt.ptr,ht.ptr,batch*64*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
-    checked(cudaMemcpyAsync(di.ptr,hi.ptr,batch*256*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
-    checked(cudaMemcpyAsync(dm.ptr,hm.ptr,batch*12*sizeof(float),cudaMemcpyHostToDevice,stream));
+    auto *di = device_input.ptr + batch * 64;
+    checked(cudaMemcpyAsync(device_input.ptr,host_input.ptr,input_words()*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
     if(!context->enqueueV3(stream)) throw std::runtime_error("TensorRT enqueue failed");
-    if(q_prior_beta>=0.f)
-      q_prior_heads<<<batch,256,0,stream>>>(policy.ptr,q.ptr,wdl.ptr,di.ptr,fused.ptr,raw.ptr,q_prior_beta);
-    else fuse_heads<<<batch,256,0,stream>>>(policy.ptr,q.ptr,wdl.ptr,di.ptr,fused.ptr,raw.ptr);
+    if(compact && return_q)
+      search_q_prior_q<<<batch,32,0,stream>>>(policy.ptr,q.ptr,wdl.ptr,di,fused.ptr,q_prior_beta);
+    else if(compact)
+      search_q_prior<<<batch,32,0,stream>>>(policy.ptr,q.ptr,wdl.ptr,di,fused.ptr,q_prior_beta);
+    else if(q_prior_beta>=0.f)
+      q_prior_heads<<<batch,256,0,stream>>>(policy.ptr,q.ptr,wdl.ptr,di,fused.ptr,raw.ptr,q_prior_beta);
+    else fuse_heads<<<batch,256,0,stream>>>(policy.ptr,q.ptr,wdl.ptr,di,fused.ptr,raw.ptr);
     checked(cudaGetLastError());
-    checked(cudaMemcpyAsync(ho.ptr,fused.ptr,batch*515*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    checked(cudaMemcpyAsync(ho.ptr,fused.ptr,batch*stride*sizeof(float),cudaMemcpyDeviceToHost,stream));
   }
 };
 } // namespace
@@ -182,12 +289,16 @@ struct TrtInference::Impl {
   Stream stream;
   std::unique_ptr<nvinfer1::IRuntime> runtime;
   std::unique_ptr<nvinfer1::ICudaEngine> engine;
+  std::unique_ptr<Buffer<uint8_t>> workspace;
   std::vector<std::unique_ptr<Slot>> slots;
+  bool compact;
+  bool return_q;
   bool graphs;
   int last = 0;
-  Impl(const std::string &path, int maximum, bool use_graphs, float beta) : graphs(use_graphs) {
+  Impl(const std::string &path, int maximum, bool use_graphs, float beta, bool search, bool with_q)
+      : compact(search && beta >= 0.f), return_q(with_q && search && beta >= 0.f), graphs(use_graphs) {
     if(!std::isfinite(beta) || beta < -1.f) throw std::runtime_error("Invalid Q prior beta");
-    if(maximum<1 || maximum>16) throw std::runtime_error("Batch must be in1..16");
+    if(maximum<1 || maximum>64) throw std::runtime_error("Batch must be in 1..64");
     std::ifstream file(path,std::ios::binary);
     if(!file) throw std::runtime_error("Cannot open TensorRT plan");
     std::vector<char> bytes((std::istreambuf_iterator<char>(file)),{});
@@ -200,8 +311,18 @@ struct TrtInference::Impl {
        engine->getTensorDataType("moves")!=nvinfer1::DataType::kINT32 ||
        engine->getTensorDataType("meta")!=nvinfer1::DataType::kFLOAT)
       throw std::runtime_error("Unexpected input types");
-    for(int n=1;n<=maximum;++n) {
-      auto slot=std::make_unique<Slot>(*engine,n,beta);
+    for(int n=1;n<=maximum;++n)
+      slots.push_back(std::make_unique<Slot>(*engine,n,beta,compact,return_q));
+#if NV_TENSORRT_MAJOR > 10 || (NV_TENSORRT_MAJOR == 10 && NV_TENSORRT_MINOR >= 1)
+    // Every graph executes on the same stream and finishes before the next call.
+    // Tensor addresses stay fixed while all batch sizes share activation memory.
+    size_t workspace_bytes = 0;
+    for(const auto &slot : slots)
+      workspace_bytes = std::max(workspace_bytes, slot->context->updateDeviceMemorySizeForShapes());
+    workspace=std::make_unique<Buffer<uint8_t>>(workspace_bytes);
+    for(auto &slot : slots) slot->context->setDeviceMemoryV2(workspace->ptr,workspace_bytes);
+#endif
+    for(auto &slot : slots) {
       for(int k=0;k<3;++k) slot->enqueue(stream);
       checked(cudaStreamSynchronize(stream));
       if(graphs) {
@@ -219,7 +340,6 @@ struct TrtInference::Impl {
           throw;
         }
       }
-      slots.push_back(std::move(slot));
     }
   }
   ~Impl() {
@@ -230,21 +350,28 @@ struct TrtInference::Impl {
 TrtInference::TrtInference(const std::string &path,int maximum,bool graphs)
     :TrtInference(path,maximum,graphs,-1.f) {}
 TrtInference::TrtInference(const std::string &path,int maximum,bool graphs,float beta)
-    :impl(std::make_unique<Impl>(path,maximum,graphs,beta)) {}
+    :TrtInference(path,maximum,graphs,beta,false) {}
+TrtInference::TrtInference(const std::string &path,int maximum,bool graphs,float beta,bool compact,bool with_q)
+    :impl(std::make_unique<Impl>(path,maximum,graphs,beta,compact,with_q)) {}
+bool TrtInference::compact_output() const { return impl->compact; }
+bool TrtInference::has_neural_q() const { return !impl->compact || impl->return_q; }
+int TrtInference::output_stride() const { return impl->compact ? (impl->return_q ? 513 : 257) : 515; }
+int TrtInference::value_offset() const { return (impl->compact && !impl->return_q) ? 256 : 512; }
 TrtInference::~TrtInference()=default;
 int TrtInference::maximum_batch() const { return impl->slots.size(); }
 const float *TrtInference::evaluate(const uint8_t *t,const float *m,const int16_t *ids,int n) {
   if(n<1 || n>maximum_batch() || !t || !m || !ids) throw std::runtime_error("Invalid inference batch");
   auto &s=*impl->slots[n-1];
-  for(int i=0;i<n*64;++i) s.ht.ptr[i]=t[i];
-  for(int i=0;i<n*256;++i) s.hi.ptr[i]=ids[i];
-  std::memcpy(s.hm.ptr,m,n*12*sizeof(float));
+  for(int i=0;i<n*64;++i) s.host_input.ptr[i]=t[i];
+  for(int i=0;i<n*256;++i) s.host_input.ptr[n*64+i]=ids[i];
+  std::memcpy(s.host_input.ptr+s.meta_offset(),m,n*12*sizeof(float));
   if(impl->graphs) checked(cudaGraphLaunch(s.executable,impl->stream));
   else s.enqueue(impl->stream);
   checked(cudaStreamSynchronize(impl->stream)); impl->last=n;
   return s.ho.ptr;
 }
 const float *TrtInference::raw_output(int n) {
+  if(impl->compact) throw std::runtime_error("Raw heads unavailable in search-only mode");
   if(n!=impl->last || n<1) throw std::runtime_error("No matching completed inference");
   auto &s=*impl->slots[n-1];
   checked(cudaMemcpyAsync(s.hr.ptr,s.raw.ptr,n*515*sizeof(float),cudaMemcpyDeviceToHost,impl->stream));

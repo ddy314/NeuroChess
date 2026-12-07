@@ -1,5 +1,6 @@
 import chess
 import numpy as np
+import pytest
 import torch
 
 from neurochess import ModelConfig, NeuroChessModel, QHeadConfig, load_model
@@ -52,3 +53,46 @@ def test_checkpoint_round_trip(tmp_path):
     inputs = [torch.as_tensor(x[None]) for x in encode_inputs(chess.Board())[:3]]
     for a, b in zip(model(*inputs), loaded(*inputs)):
         assert torch.equal(a, b)
+
+
+def test_structured_ffn_export_keeps_heads_and_finite_outputs():
+    from neurochess.ffn_pruning import prune_ffn
+
+    model = tiny_model()
+    row = encode_inputs(chess.Board())
+    batch = tuple(np.stack([x, x]) for x in row[:3])
+    for module in model.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.to(torch.bfloat16)
+    head = model.value[0].weight.detach().clone()
+    prune_ffn(model, batch, torch.device('cpu'), 96)
+    assert all(block.ff[0].out_features == block.ff[2].in_features == 96 for block in model.blocks)
+    assert torch.equal(head, model.value[0].weight)
+    with torch.inference_mode(), torch.autocast('cpu', dtype=torch.bfloat16):
+        policy, q, wdl = model(*(torch.as_tensor(x) for x in batch))
+    assert policy.shape == q.shape == (2, 256)
+    assert wdl.shape == (2, 3)
+    assert all(torch.isfinite(v).all() for v in (policy, q, wdl))
+
+
+def test_load_model_use_ema_preserves_buffers(tmp_path):
+    model = tiny_model()
+    ckpt = model.checkpoint()
+    ckpt['ema'] = {
+        k: (v + 1.0 if torch.is_floating_point(v) else v.clone())
+        for k, v in model.named_parameters()
+    }
+    path = tmp_path / 'with_ema.pt'
+    torch.save(ckpt, path)
+
+    loaded_ema = load_model(path, use_ema=True)
+    assert torch.equal(loaded_ema.q_head.centers, model.q_head.centers)
+    for name, param in loaded_ema.named_parameters():
+        orig = dict(model.named_parameters())[name]
+        if torch.is_floating_point(orig):
+            assert torch.allclose(param, orig + 1.0)
+
+    no_ema_path = tmp_path / 'no_ema.pt'
+    torch.save(model.checkpoint(), no_ema_path)
+    with pytest.raises(ValueError, match='EMA'):
+        load_model(no_ema_path, use_ema=True)

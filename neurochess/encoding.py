@@ -3,12 +3,29 @@
 Positions are encoded from the side to move's point of view: for black, ranks
 are flipped (files never are, which keeps castling semantics intact).
 """
+import hashlib
+
 import chess
 import numpy as np
 
 MAX_MOVES = 256
 META_SIZE = 12
 PROMOTIONS = [None, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN]
+
+
+def position_key(board: chess.Board) -> bytes:
+    """16-byte BLAKE2b canonical board key ignoring halfmove/fullmove clocks."""
+    ep = board.ep_square if board.has_legal_en_passant() else None
+    ep_str = chess.square_name(ep) if ep is not None else '-'
+    board_fen, side, castling, *_ = board.fen().split()
+    canonical = f'{board_fen} {side} {castling} {ep_str}'
+    return hashlib.blake2b(canonical.encode('ascii'), digest_size=16).digest()
+
+
+def split_for_key(key: bytes) -> str:
+    """Deterministic 98/1/1 train/val/test split by canonical board key."""
+    bucket = int.from_bytes(key[:8], 'little') % 100
+    return 'val' if bucket == 0 else 'test' if bucket == 1 else 'train'
 
 
 def move_id(move: chess.Move, turn: chess.Color) -> int:

@@ -11,6 +11,14 @@ public:
   TrtInference(const std::string &plan, int maximum_batch = 8, bool graphs = true);
   // Explicit Q-v2 prior mode; negative beta retains the legacy head fusion.
   TrtInference(const std::string &plan, int maximum_batch, bool graphs, float q_prior_beta);
+  // Search-only Q-prior output has 257 floats per row (logits and value),
+  // or 513 floats when return_q=true (logits, clamped Q[256], value).
+  TrtInference(const std::string &plan, int maximum_batch, bool graphs, float q_prior_beta,
+               bool compact_search, bool return_q = false);
+  bool compact_output() const;
+  bool has_neural_q() const;
+  int output_stride() const;
+  int value_offset() const;
   ~TrtInference();
   TrtInference(const TrtInference &) = delete;
   TrtInference &operator=(const TrtInference &) = delete;

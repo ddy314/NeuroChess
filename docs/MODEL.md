@@ -32,11 +32,22 @@ The exporter ([`export.py`](../neurochess/export.py)) converts the PyTorch check
 
 Because TensorRT plans are compiled for a specific GPU architecture and TensorRT version, export the `.plan` file on the machine where the engine will run.
 
+### Experimental FFN compression
+
+The published model has 3,584 neurons in each of its 16 feed-forward layers. An experimental export can retain 2,688 per layer. It ranks neurons by activation energy and output-weight norm, then fits the retained output weights and bias to approximate the dropped neurons' contribution. The fit uses activations from 256 calibration boards. The exporter recalibrates INT8 ranges on all 1,024 calibration boards after compression.
+
+```bash
+python -m neurochess.export --model models/neurochess-13750.pt --out models/ \
+  --max-batch 16 --ffn-width 2688
+```
+
+This writes `models/neurochess-13750-int8-ffn2688.plan`. Pass this file to `--engine` and keep the 8192-simulation budget when comparing it with the release.
+
 ## Native search and UCI runtime
 
 The native engine ([`main.cpp`](../engine/src/main.cpp), [`mcts.hpp`](../engine/src/mcts.hpp), [`trt_inference.cu`](../engine/src/trt_inference.cu)) runs search and inference entirely in C++/CUDA:
 
-- **Q-guided priors (`--q-prior-beta`)**: A fused CUDA kernel shifts each legal move's policy logit by `beta * (Q - E_p[Q])`, boosting tactically sound moves before search even expands them. Inside the tree, `Q` also provides two virtual observations on unvisited edges before falling back to WDL first-play urgency.
+- **Q-guided priors (`--q-prior-beta`)**: A fused CUDA kernel shifts each legal move's policy logit by `beta * (Q - E_p[Q])`, boosting tactically sound moves before search even expands them. In this mode, unvisited edges use WDL first-play urgency. The legacy head-fusion mode uses two virtual observations for supported actions.
 - **History-free mode (`--history-free`)**: Masks out the halfmove clock, repetition flags, and fullmove number so evaluations depend purely on board state and maximize cache hits across transpositions.
 - **Batched PUCT with virtual loss**: Collects up to `--batch` distinct uncached leaves per inference round using virtual loss, deduplicates repeated positions within the batch, and checks an LRU evaluation cache (default 32,768 entries).
 - **CUDA Graphs**: Pre-captures host-to-device transfers, TensorRT inference, and head-fusion kernels for every batch size `1..batch` to eliminate kernel-launch overhead.
@@ -55,5 +66,14 @@ The native engine ([`main.cpp`](../engine/src/main.cpp), [`mcts.hpp`](../engine/
 | `--cache <N>` | `32768` | LRU evaluation cache capacity in positions (`0` disables) |
 | `--history-free` | off | Masks halfmove clock, repetition flags, and fullmove number |
 | `--no-graphs` | off | Disables CUDA Graph capture |
+| `--flush-draws` | off | Flushes outstanding evaluations before revisiting a known draw while their virtual losses are active |
+| `--root-probe` | off | Checks forced moves, mate in two, and bounded checking sequences up to five attacking moves against every legal defense |
+| `--syzygy <directory>` | off | Uses local Syzygy DTZ tables when a legal root move is available, with PUCT fallback |
 
 See [Quick start](../README.md#quick-start) for build and launch commands.
+
+The search-only Q-prior kernel returns 256 logits and one WDL value per position. It uses one CUDA warp per position and preserves the reduction order used for full diagnostic output. Each inference batch uses one pinned input transfer. On TensorRT 10.1 and newer, the sequential batch contexts share one activation workspace.
+
+To try the tactical search at the published budget, append `--flush-draws --root-probe` to the README's 8192-simulation command. UCI telemetry reports `decision`, the actual number of completed simulations, and `network_inputs`. A forced move or complete mate proof can return before the simulation budget is spent.
+
+For optional Syzygy support, set `-DNEUROCHESS_FATHOM_SOURCE=/path/to/Fathom` when configuring CMake. Pass the directory containing the WDL and DTZ files with `--syzygy`. Positions outside the available tables, positions with castling rights, and positions with recorded repetitions and a nonzero halfmove clock continue through search. [Fathom source and table formats](https://github.com/jdart1/Fathom)

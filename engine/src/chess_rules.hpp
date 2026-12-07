@@ -48,22 +48,28 @@ bool insufficient(const Board &b) {
   }
   return true;
 }
-int terminal(Board &b, const Movelist &moves, bool repeated) {
+int terminal(Board &b, const Movelist &moves, bool /*repeated*/ = false) {
   if (moves.empty())
     return b.inCheck() ? -1 : 0;
   if (insufficient(b) || b.halfMoveClock() >= 100 || b.isRepetition(2))
     return 0;
-  if (repeated || b.halfMoveClock() == 99)
-    for (auto m : moves) {
+  return Unknown;
+}
+inline bool opponent_can_draw(Board &b, const Movelist &replies, bool repeated) {
+  if (terminal(b, replies, repeated) == 0)
+    return true;
+  if (repeated || b.halfMoveClock() == 99) {
+    for (auto m : replies) {
       bool fifty = b.halfMoveClock() == 99 &&
                    b.at(m.from()).type() != PieceType::PAWN && !b.isCapture(m);
       b.makeMove(m);
       bool draw = b.isRepetition(2) || (fifty && movegen::anylegalmoves(b));
       b.unmakeMove(m);
       if (draw)
-        return 0;
+        return true;
     }
-  return Unknown;
+  }
+  return false;
 }
 void encode(const Board &b, int ep, uint8_t *tokens, float *meta) {
   int flip = b.sideToMove() == Color::WHITE ? 0 : 56;
