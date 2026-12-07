@@ -851,8 +851,10 @@ def main():
     args = p.parse_args()
     args.work_dir.mkdir(parents=True, exist_ok=True)
     server, _thread, bound_port = start_selfplay_dashboard_server(args.work_dir, host=args.host, port=args.port)
+    display_host = '127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host
     print(
-        f'NeuroChess self-play dashboard listening on http://{args.host}:{bound_port} (watching {args.work_dir})',
+        f'NeuroChess self-play dashboard listening on http://{display_host}:{bound_port} '
+        f'(bound {args.host}:{bound_port}, watching {args.work_dir})',
         flush=True,
     )
     try:
