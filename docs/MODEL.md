@@ -12,7 +12,7 @@ Each position is passed as three tensors (see [`encoding.py`](../neurochess/enco
 
 ## Network architecture
 
-A 16-layer pre-norm Transformer (`896` channels, `14` attention heads, `GELU` feed-forward blocks; `155,691,271` total parameters) processes the 64 square tokens conditioned on the metadata vector, then evaluates all legal moves in a single pass ([`model.py`](../neurochess/model.py)):
+A 16-layer pre-norm Transformer (`896` channels, `14` attention heads, `GELU` feed-forward blocks; `155,549,959` total parameters) processes the 64 square tokens conditioned on the metadata vector, then evaluates all legal moves in a single pass ([`model.py`](../neurochess/model.py)):
 
 | Head | How it works | Output |
 |---|---|---|
@@ -32,17 +32,6 @@ The exporter ([`export.py`](../neurochess/export.py)) converts the PyTorch check
 
 Because TensorRT plans are compiled for a specific GPU architecture and TensorRT version, export the `.plan` file on the machine where the engine will run.
 
-### Experimental FFN compression
-
-The published model has 3,584 neurons in each of its 16 feed-forward layers. An experimental export can retain 2,688 per layer. It ranks neurons by activation energy and output-weight norm, then fits the retained output weights and bias to approximate the dropped neurons' contribution. The fit uses activations from 256 calibration boards. The exporter recalibrates INT8 ranges on all 1,024 calibration boards after compression.
-
-```bash
-python -m neurochess.export --model models/neurochess-13750.pt --out models/ \
-  --max-batch 16 --ffn-width 2688
-```
-
-This writes `models/neurochess-13750-int8-ffn2688.plan`. Pass this file to `--engine` and keep the 8192-simulation budget when comparing it with the release.
-
 ## Native search and UCI runtime
 
 The native engine ([`main.cpp`](../engine/src/main.cpp), [`mcts.hpp`](../engine/src/mcts.hpp), [`trt_inference.cu`](../engine/src/trt_inference.cu)) runs search and inference entirely in C++/CUDA:
@@ -61,7 +50,7 @@ The native engine ([`main.cpp`](../engine/src/main.cpp), [`mcts.hpp`](../engine/
 | `--uci` | off | Run in UCI loop mode (otherwise evaluates `--fen`) |
 | `--simulations <N>` | `16384` | Simulation budget per move |
 | `--time <sec>` | `0.5` | Time limit per move in seconds (`-1` for simulation-only search) |
-| `--batch <N>` | `8` | Inference batch size (`1`–`16`) |
+| `--batch <N>` | `8` | Inference batch size, limited by the TensorRT plan |
 | `--q-prior-beta <val>` | off | Weight for mixing centered action-value `Q` into policy priors (`p + beta * (Q - E_p[Q])`) |
 | `--cache <N>` | `32768` | LRU evaluation cache capacity in positions (`0` disables) |
 | `--history-free` | off | Masks halfmove clock, repetition flags, and fullmove number |

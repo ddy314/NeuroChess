@@ -130,12 +130,12 @@ def _is_pid_alive(pid: int | None) -> bool | None:
         return False
 
 
-def _read_log_tail(path: Path, max_lines: int = 80) -> list[str]:
+def _read_log_tail(path: Path, max_lines: int = 80, max_bytes: int = 65536) -> list[str]:
     if not path.exists():
         return []
     try:
         size = path.stat().st_size
-        read_bytes = min(size, 65536)
+        read_bytes = min(size, max_bytes)
         with path.open('rb') as f:
             if size > read_bytes:
                 f.seek(size - read_bytes)

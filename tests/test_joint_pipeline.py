@@ -20,15 +20,23 @@ from neurochess.dataset import (
     DTYPE,
     FLAG_FULL_ACTION,
     EpochSourcePool,
+    MultiSourceMixture,
     ShardWriter,
     empty_record,
     joint_terms,
     numpy_batch,
 )
+from neurochess.fp8_linear import FP8Linear
 from neurochess.model import ModelConfig, NeuroChessModel, QHeadConfig, load_model
 from neurochess.lc0_decode import LC0_MOVE_TO_IDX
-from neurochess.lc0_teacher import board_history_from_uci, encode_lc0_classic_112, lc0_move_index
-from scripts.relabel_joint import build_joint_row, load_exclude_keys, wdl_from_scalar
+from neurochess.lc0_teacher import (
+    _encode_child_from_suffix,
+    _encode_child_suffix_91,
+    board_history_from_uci,
+    encode_lc0_classic_112,
+    lc0_move_index,
+)
+from scripts.relabel_joint import build_joint_row, iter_input_records, load_exclude_keys, wdl_from_scalar
 from scripts.run_joint_loop import DEFAULT_TRT_DEPS, DEFAULT_TRT_PY, stage_training_dataset, trt_env
 
 
@@ -103,13 +111,15 @@ def test_relabel_joint_build_row_and_dataset_compat(tmp_path):
     legal = list(b.legal_moves)
     assert len(legal) > 0
 
-    # Mock Lc0 output with full Q coverage -> expect FLAG_FULL_ACTION
+    # 1) Non-overridden full Q coverage -> expect FLAG_FULL_ACTION and all qmask True.
+    q_lc0_poisoned = np.linspace(0.5, -0.2, len(legal), dtype=np.float32)
+    q_lc0_poisoned[3] = 0.99  # stale tactically-blind Lc0 Q on a non-PV move
     lc0_res_full = dict(
         board=b,
         legal_moves=legal,
         policy=np.full(len(legal), 1.0 / len(legal), dtype=np.float32),
         wdl=np.array([0.8, 0.15, 0.05], dtype=np.float32),
-        q=np.linspace(0.5, -0.2, len(legal), dtype=np.float32),
+        q=q_lc0_poisoned,
         qmask=np.ones(len(legal), dtype=bool),
     )
     sp_rec = dict(
@@ -119,18 +129,30 @@ def test_relabel_joint_build_row_and_dataset_compat(tmp_path):
         root_v=0.85,
         game_z=1.0,
     )
+    row_full, st_full = build_joint_row(b, lc0_res_full, sp_rec=sp_rec, sf_override_pvs=None)
+    assert row_full.dtype == DTYPE
+    assert st_full['full_action'] is True and st_full['overridden'] is False
+    assert (int(row_full['flags']) & FLAG_FULL_ACTION) != 0
+    n = len(legal)
+    assert abs(float(row_full['policy'][:n].sum()) - 1.0) < 1e-2
+    assert abs(float(row_full['value'].sum()) - 1.0) < 1e-5
+    assert bool(row_full['qmask'][:n].all())
+
+    # 2) Stockfish override must clear stale unverified Lc0 Q entries so legal[3] cannot outrank SF best.
     sf_override = [
         (legal[2].uci(), 300.0, 0.95, np.array([0.97, 0.03, 0.0], dtype=np.float32)),
         (legal[0].uci(), 50.0, 0.25, np.array([0.45, 0.35, 0.20], dtype=np.float32)),
     ]
     row, st = build_joint_row(b, lc0_res_full, sp_rec=sp_rec, sf_override_pvs=sf_override)
     assert row.dtype == DTYPE
-    assert st['full_action'] is True and st['overridden'] is True
-    assert (int(row['flags']) & FLAG_FULL_ACTION) != 0
-    n = len(legal)
+    assert st['overridden'] is True
+    assert st['full_action'] is False
+    assert (int(row['flags']) & FLAG_FULL_ACTION) == 0
+    assert st['q_covered'] == 2
+    assert bool(row['qmask'][2]) and bool(row['qmask'][0])
+    assert not bool(row['qmask'][3])
     assert abs(float(row['policy'][:n].sum()) - 1.0) < 1e-2
     assert abs(float(row['value'].sum()) - 1.0) < 1e-5
-    assert bool(row['qmask'][:n].all())
 
     # Add enough distinct train rows to verify ShardWriter -> EpochSourcePool -> joint_terms
     cur = chess.Board()
@@ -381,3 +403,355 @@ def test_selfplay_dashboard_snapshot_and_server(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_lc0_child_suffix_bit_exact():
+    h1_w = [chess.Board()]
+    h1_b_board = chess.Board()
+    h1_b_board.push_uci('e2e4')
+    h1_b = [(h1_b_board, True)]
+    h3 = board_history_from_uci(chess.STARTING_FEN, ['e2e4', 'e7e5'], max_len=8)
+    h8 = board_history_from_uci(
+        chess.STARTING_FEN,
+        ['g1f3', 'g8f6', 'f3g1', 'f6g8', 'g1f3', 'g8f6', 'f3g1', 'f6g8', 'e2e4'],
+        max_len=8,
+    )
+    for hist in (h1_w, h1_b, h3, h8):
+        last = hist[-1]
+        parent = last[0] if isinstance(last, tuple) else last
+        suffix = _encode_child_suffix_91(hist, not parent.turn)
+        for occ_rep2 in (False, True):
+            for mv in list(parent.legal_moves)[:4]:
+                child = parent.copy(stack=False)
+                child.push(mv)
+                fast = _encode_child_from_suffix(child, occ_rep2, suffix, rule50_scale=1.0, classic_turn_plane=True)
+                ref = encode_lc0_classic_112(list(hist[-7:]) + [(child, occ_rep2)], rule50_scale=1.0, classic_turn_plane=True)
+                np.testing.assert_array_equal(fast, ref)
+
+
+def test_incremental_history_replay_matches_full(tmp_path):
+    alt_fen = 'r1bqk2r/pp1pppbp/2n2np1/6B1/2P1P3/2NQ4/PP3PPP/R3KBNR b KQkq - 0 10'
+    g1_moves = ['g1f3', 'g8f6', 'f3g1', 'f6g8', 'g1f3', 'g8f6', 'e2e4', 'e7e5', 'd2d4', 'e5d4']
+    g2_moves = ['e8g8', 'e1c1', 'd7d6']
+
+    raw_recs = []
+    b1 = chess.Board()
+    for i, uci in enumerate(g1_moves):
+        b1.push_uci(uci)
+        raw_recs.append({
+            'fen': chess.STARTING_FEN,
+            'moves': g1_moves[:i + 1],
+            'pos_fen': b1.fen(),
+            'policy': [[list(b1.legal_moves)[0].uci(), 1.0]],
+            'q': [],
+            'root_v': 0.0,
+            'game_z': 0.0,
+            'full': (i % 2 == 0),
+        })
+    b2 = chess.Board(alt_fen)
+    for i, uci in enumerate(g2_moves):
+        b2.push_uci(uci)
+        raw_recs.append({
+            'fen': alt_fen,
+            'moves': g2_moves[:i + 1],
+            'pos_fen': b2.fen(),
+            'policy': [[list(b2.legal_moves)[0].uci(), 1.0]],
+            'q': [],
+            'root_v': 0.1,
+            'game_z': 1.0,
+            'full': True,
+        })
+
+    jsonl_path = tmp_path / 'games.jsonl'
+    jsonl_path.write_text('\n'.join(json.dumps(r) for r in raw_recs) + '\n', encoding='utf-8')
+
+    for only_full in (False, True):
+        got = list(iter_input_records([jsonl_path], only_full=only_full))
+        expected = [r for r in raw_recs if not only_full or r['full']]
+        assert len(got) == len(expected)
+        for rec, exp in zip(got, expected):
+            assert rec['board'].fen() == exp['pos_fen']
+            ref_hist = board_history_from_uci(exp['fen'], exp['moves'], max_len=8)
+            np.testing.assert_array_equal(
+                encode_lc0_classic_112(rec['history']),
+                encode_lc0_classic_112(ref_hist),
+            )
+
+
+def test_run_joint_loop_sliding_window_and_anti_exhaustion(tmp_path):
+    anchor = tmp_path / 'anchor'
+    (anchor / 'lichess_eval').mkdir(parents=True)
+    wa = ShardWriter(anchor / 'lichess_eval', shard_size=64)
+    b = chess.Board()
+    for i in range(64):
+        nb = b.copy(stack=False)
+        mvs = list(nb.legal_moves)
+        if i < len(mvs):
+            nb.push(mvs[i % len(mvs)])
+        else:
+            nb.push(mvs[0])
+            nb.push(list(nb.legal_moves)[i % len(list(nb.legal_moves))])
+        row, _ = empty_record(nb)
+        row['policy'][0] = 1.0
+        row['value'] = [0.3, 0.4, 0.3]
+        row['value_weight'] = 1.0
+        wa.add('train', row)
+    wa.close()
+    (anchor / 'manifest.json').write_text(json.dumps({
+        'recommended_mixture': {'lichess_eval': 1.0},
+        'recommended_max_epochs': {'lichess_eval': 100.0},
+    }))
+
+    shards_root = tmp_path / 'shards'
+    round_dirs = []
+    seen_pos = set()
+    queue = [chess.Board()]
+    distinct_boards = []
+    while len(distinct_boards) < 80 and queue:
+        nb = queue.pop(0)
+        k = nb.board_fen() + (' w' if nb.turn else ' b')
+        if k in seen_pos or nb.is_game_over():
+            continue
+        seen_pos.add(k)
+        distinct_boards.append(nb)
+        for mv in list(nb.legal_moves)[:4]:
+            cb = nb.copy(stack=False)
+            cb.push(mv)
+            queue.append(cb)
+
+    idx = 0
+    for r in range(1, 4):
+        rdir = shards_root / f'round_{r:03d}'
+        wr = ShardWriter(rdir, shard_size=16)
+        for _ in range(24):
+            row, _ = empty_record(distinct_boards[idx])
+            idx += 1
+            row['policy'][0] = 1.0
+            row['value'] = [0.25, 0.5, 0.25]
+            row['value_weight'] = 1.0
+            wr.add('train', row)
+        row_v, _ = empty_record(distinct_boards[idx])
+        idx += 1
+        row_v['policy'][0] = 1.0
+        row_v['value'] = [0.25, 0.5, 0.25]
+        row_v['value_weight'] = 1.0
+        wr.add('val', row_v)
+        wr.close()
+        round_dirs.append(rdir)
+
+    ds = tmp_path / 'dataset'
+    mix, max_ep = stage_training_dataset(
+        ds,
+        anchor,
+        selfplay_weight=0.50,
+        selfplay_max_epochs=2.0,
+        window_round_dirs=round_dirs[-2:],
+        train_steps=40,
+        effective_batch=32,
+        auto_cap_selfplay_weight=True,
+        last_run_provenance={'written': 24},
+    )
+    sp_dir = ds / 'selfplay_joint'
+    sp_train_files = sorted(sp_dir.glob('train-*.npy'))
+    assert len(sp_train_files) == 4
+    assert all(p.is_symlink() and 'round_001' not in str(p.resolve()) for p in sp_train_files)
+    sp_manifest = json.loads((sp_dir / 'manifest.json').read_text())
+    assert sp_manifest['active_rounds'] == ['round_002', 'round_003']
+    assert sp_manifest['counts']['train'] == 48
+    assert mix['selfplay_joint'] < 0.08
+
+    mixture = MultiSourceMixture(ds, mix, max_epochs=max_ep, microbatch=8, effective_batch=32, seed=42, pin_memory=False)
+    try:
+        for _ in range(40):
+            mixture.make_update()
+        assert not mixture.pools['selfplay_joint'].exhausted
+    finally:
+        mixture.close()
+
+
+def test_fp8_linear_compiled_backward_matches_bf16():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) < (8, 9):
+        pytest.skip('FP8 requires Ada/Hopper CUDA GPU (SM >= 8.9)')
+
+    torch.manual_seed(0)
+    ref = torch.nn.Linear(32, 48, bias=True, device='cuda', dtype=torch.bfloat16)
+    fp8 = FP8Linear(torch.nn.Linear(32, 48, bias=True, device='cuda', dtype=torch.bfloat16))
+    with torch.no_grad():
+        fp8.weight.copy_(ref.weight)
+        fp8.bias.copy_(ref.bias)
+
+    x_ref = torch.randn(16, 32, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+    x_fp8 = x_ref.detach().clone().requires_grad_(True)
+
+    y_ref = ref(x_ref)
+    y_fp8 = fp8(x_fp8)
+    assert torch.isfinite(y_fp8).all()
+    assert torch.allclose(y_fp8, y_ref, atol=0.35, rtol=0.15)
+
+    g = torch.randn_like(y_ref)
+    y_ref.backward(g)
+    y_fp8.backward(g)
+    for tensor in (x_fp8.grad, fp8.weight.grad, fp8.bias.grad):
+        assert tensor is not None and torch.isfinite(tensor).all()
+    assert torch.allclose(x_fp8.grad, x_ref.grad, atol=0.5, rtol=0.2)
+    assert torch.allclose(fp8.weight.grad, ref.weight.grad, atol=0.5, rtol=0.2)
+    assert torch.allclose(fp8.bias.grad, ref.bias.grad, atol=1e-2, rtol=1e-2)
+
+    # Compiled regression check on the exact Transformer FFN shape (896 -> 2688, batch 64x64)
+    for w_dtype in (torch.bfloat16, torch.float32):
+        fp8_ff = FP8Linear(torch.nn.Linear(896, 2688, bias=True, device='cuda', dtype=w_dtype))
+        compiled_ff = torch.compile(fp8_ff, fullgraph=False, dynamic=False)
+        xc = torch.randn(64, 64, 896, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            yc = compiled_ff(xc)
+            loss = yc.square().mean()
+        loss.backward()
+        for tensor in (yc, xc.grad, fp8_ff.weight.grad, fp8_ff.bias.grad):
+            assert tensor is not None and torch.isfinite(tensor).all()
+
+
+def test_loop_logger_flushes_each_line_live(tmp_path):
+    from scripts.run_joint_loop import _LoopLogger
+
+    log_path = tmp_path / 'loop.log'
+    logger = _LoopLogger(log_path)
+    child_code = (
+        "from pathlib import Path\n"
+        "import sys, time\n"
+        f"p = Path({str(log_path)!r})\n"
+        "print('LIVE_MARKER_12345', flush=True)\n"
+        "deadline = time.monotonic() + 3.0\n"
+        "while time.monotonic() < deadline:\n"
+        "    if p.exists() and 'LIVE_MARKER_12345' in p.read_text(encoding='utf-8'):\n"
+        "        sys.exit(0)\n"
+        "    time.sleep(0.02)\n"
+        "sys.exit(2)\n"
+    )
+    try:
+        out = logger.run_cmd([sys.executable, '-c', child_code])
+        assert 'LIVE_MARKER_12345' in out
+    finally:
+        logger.close()
+
+
+def test_selfplay_dashboard_groups_sparse_katago_games_and_counts_raw(tmp_path):
+    from scripts.selfplay_dashboard import _read_recent_selfplay_tail, build_selfplay_snapshot
+
+    work = tmp_path / 'joint-run'
+    (work / 'raw').mkdir(parents=True)
+    sparse_records = [
+        {
+            'fen': chess.STARTING_FEN,
+            'moves': ['e2e4'],
+            'pos_fen': 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
+            'policy': [['e7e5', 0.7], ['c7c5', 0.3]],
+            'root_v': 0.02,
+            'game_z': -1.0,
+            'sims': 384,
+            'mode': 'katago',
+            'full': True,
+        },
+        {
+            'fen': chess.STARTING_FEN,
+            'moves': ['e2e4', 'e7e5', 'g1f3', 'b8c6'],
+            'pos_fen': 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+            'policy': [['f1b5', 0.6], ['f1c4', 0.4]],
+            'root_v': 0.05,
+            'game_z': 1.0,
+            'sims': 384,
+            'mode': 'katago',
+            'full': True,
+        },
+        {
+            'fen': chess.STARTING_FEN,
+            'moves': ['e2e4', 'e7e5', 'g1f3', 'b8c6', 'f1b5', 'a7a6'],
+            'pos_fen': 'r1bqkbnr/1ppp1ppp/p1n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4',
+            'policy': [['b5a4', 0.8], ['b5c6', 0.2]],
+            'root_v': 0.08,
+            'game_z': 1.0,
+            'sims': 384,
+            'mode': 'katago',
+            'full': True,
+        },
+        {
+            'fen': chess.STARTING_FEN,
+            'moves': ['d2d4', 'd7d5'],
+            'pos_fen': 'rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2',
+            'policy': [['c2c4', 0.7], ['g1f3', 0.3]],
+            'root_v': 0.01,
+            'game_z': 0.0,
+            'sims': 384,
+            'mode': 'katago',
+            'full': True,
+        },
+        {
+            'fen': chess.STARTING_FEN,
+            'moves': ['d2d4', 'd7d5', 'c2c4', 'e7e6'],
+            'pos_fen': 'rnbqkbnr/ppp2ppp/4p3/3p4/2PP4/8/PP2PPPP/RNBQKBNR w KQkq - 0 3',
+            'policy': [['b1c3', 0.5], ['g1f3', 0.5]],
+            'root_v': 0.02,
+            'game_z': 0.0,
+            'sims': 384,
+            'mode': 'katago',
+            'full': True,
+        },
+    ]
+    raw_file = work / 'raw' / 'round_001.jsonl'
+    raw_file.write_text('\n'.join(json.dumps(r) for r in sparse_records) + '\n', encoding='utf-8')
+    (work / 'loop_state.json').write_text(json.dumps({
+        'pid': os.getpid(),
+        'total_rounds': 4,
+        'current_round': 1,
+        'current_stage': 'relabel',
+        'config': {'mode': 'katago', 'games_per_round': 64, 'concurrency': 32, 'batch': 32},
+        'rounds': {'1': {'selfplay_done': True, 'relabel_done': False, 'train_done': False, 'export_done': False}},
+    }))
+    (work / 'loop.log').write_text(
+        '[2026-12-07 10:00:00] === Round 1/4: Stage 2 Hybrid BT4+SF Relabel ===\n'
+        '[relabel_joint] written=3 dup=0 rate=65.0 pos/s sf_override=5.0% full_action=20.0%\n'
+    )
+
+    rt = _read_recent_selfplay_tail(work / 'raw')
+    assert len(rt['recent_games']) == 2
+    assert rt['recent_games'][0]['positions_recorded'] == 2
+    assert rt['recent_games'][1]['positions_recorded'] == 3
+
+    snap = build_selfplay_snapshot(work, include_gpu=False)
+    assert snap['current_raw_lines'] == 5
+    assert snap['parsed']['relabel_latest']['written'] == 3
+
+
+def test_compute_val_score_equal_vs_mixture():
+    from scripts.train_local import compute_val_score
+
+    report = {
+        'selfplay_joint': {'metrics': {'policy': 1.8, 'q': 3.0, 'value': 0.6}},
+        'lichess_eval': {'metrics': {'policy': 1.8, 'q': 2.2, 'value': 0.3}},
+        'syzygy_local': {'metrics': {'policy': 0.0, 'q': 0.8, 'value': 0.0}},
+        'chessbench': {'metrics': {'policy': None, 'q': 1.5, 'value': None}},
+    }
+    expected_equal = (3.9 + 3.2 + 0.4) / 3.0
+    assert compute_val_score(report, None, mode='equal') == pytest.approx(expected_equal)
+
+    weights = {'selfplay_joint': 0.30, 'lichess_eval': 0.60, 'syzygy_local': 0.10, 'chessbench': 0.50}
+    expected_mix = 0.30 * 3.9 + 0.60 * 3.2 + 0.10 * 0.4
+    assert compute_val_score(report, weights, mode='mixture') == pytest.approx(expected_mix)
+
+    zero_weights = {'selfplay_joint': 0.0, 'lichess_eval': 0.0, 'syzygy_local': 0.0, 'chessbench': 0.50}
+    assert compute_val_score(report, zero_weights, mode='mixture') == pytest.approx(expected_equal)
+
+
+def test_run_joint_loop_refined_finetune_defaults():
+    from scripts.run_joint_loop import DEFAULT_GATE_OPENINGS, parse_args
+
+    args = parse_args(['--work-dir', 'output/tmp'])
+    assert args.val_score_mode == 'mixture'
+    assert args.val_limit == 2048
+    assert args.trunk_muon_lr == 2.5e-5
+    assert args.qhead_muon_lr == 6.0e-5
+    assert args.surgery_lr == 1.5e-5
+    assert args.adam_lr == 1.0e-5
+    assert args.decay_fraction == 0.40
+    assert args.min_lr_ratio == 0.05
+    assert args.ema_decay == 0.992
+    assert args.gate_openings == DEFAULT_GATE_OPENINGS

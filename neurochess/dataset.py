@@ -380,15 +380,36 @@ def histogram_target(target: torch.Tensor, bins: int = 128, sigma_bins: float = 
 
 
 def joint_terms(out: dict[str, torch.Tensor], b: dict[str, torch.Tensor],
-                label_smoothing: float = 0.0) -> dict[str, torch.Tensor]:
+                label_smoothing: float = 0.0, q_weighting: str = 'uniform') -> dict[str, torch.Tensor]:
+    if q_weighting not in ('uniform', 'policy'):
+        raise ValueError(f'Unsupported q_weighting: {q_weighting!r}')
+
     legal = b['moves'] >= 0
     qm = b['qmask'].bool() & legal
     q = b['q'].float()
+    raw_policy = b['policy'].float()
+    policy = raw_policy / raw_policy.sum(-1, keepdim=True).clamp_min(1e-12)
+
     target = histogram_target(q, out['logits'].shape[-1])
     ce = -(target * out['logits'].log_softmax(-1)).sum(-1)
-    qce = (ce * qm).sum(-1) / qm.sum(-1).clamp_min(1)
-    scalar = ((out['scalar'] - q).square() * qm).sum(-1) / qm.sum(-1).clamp_min(1)
-    legacy = ((out['legacy_q'] - q).square() * qm).sum(-1) / qm.sum(-1).clamp_min(1)
+    if q_weighting == 'policy':
+        qm_f = qm.float()
+        q_cnt = qm_f.sum(-1, keepdim=True).clamp_min(1.0)
+        uniform_q = qm_f / q_cnt
+        has_pol = raw_policy.sum(-1, keepdim=True) > 1e-8
+        p_on_q = policy * qm_f
+        p_q_sum = p_on_q.sum(-1, keepdim=True)
+        use_pol = has_pol & (p_q_sum > 1e-8)
+        pol_q = torch.where(use_pol, p_on_q / p_q_sum.clamp_min(1e-8), uniform_q)
+        w_q = 0.5 * pol_q + 0.5 * uniform_q
+        w_q = (w_q * qm_f) / (w_q * qm_f).sum(-1, keepdim=True).clamp_min(1e-8)
+        qce = (ce * w_q).sum(-1)
+        scalar = ((out['scalar'] - q).square() * w_q).sum(-1)
+        legacy = ((out['legacy_q'] - q).square() * w_q).sum(-1)
+    else:
+        qce = (ce * qm).sum(-1) / qm.sum(-1).clamp_min(1)
+        scalar = ((out['scalar'] - q).square() * qm).sum(-1) / qm.sum(-1).clamp_min(1)
+        legacy = ((out['legacy_q'] - q).square() * qm).sum(-1) / qm.sum(-1).clamp_min(1)
 
     pairs = qm[:, :, None] & qm[:, None, :] & ((q[:, :, None] - q[:, None, :]) >= 0.05)
     rank = F.softplus(-(out['rank'][:, :, None] - out['rank'][:, None, :]))
@@ -396,8 +417,6 @@ def joint_terms(out: dict[str, torch.Tensor], b: dict[str, torch.Tensor],
     ranking = ((rank + qrank) * pairs).sum((-1, -2)) / pairs.sum((-1, -2)).clamp_min(1)
     qloss = qce + 0.2 * ranking + 0.05 * scalar + 0.1 * legacy
 
-    policy = b['policy'].float()
-    policy = policy / policy.sum(-1, keepdim=True).clamp_min(1e-12)
     if label_smoothing > 0.0:
         n_legal = legal.sum(-1, keepdim=True).clamp_min(1).float()
         uniform_legal = legal.float() / n_legal

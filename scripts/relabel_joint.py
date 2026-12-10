@@ -10,6 +10,7 @@ and writes NeuroChess ``DTYPE`` ``.npy`` shards ready for ``scripts/train_local.
 from __future__ import annotations
 
 import argparse
+from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -28,7 +29,7 @@ if str(ROOT) not in sys.path:
 
 from neurochess.dataset import DTYPE, FLAG_FULL_ACTION, ShardWriter, empty_record, read_npy_header
 from neurochess.encoding import MAX_MOVES, position_key, split_for_key
-from neurochess.lc0_teacher import HistoryEntry, board_history_from_uci
+from neurochess.lc0_teacher import HistoryEntry, _repetition_key, board_history_from_uci
 from neurochess.targets import score_targets
 
 DEFAULT_LC0_PLAN = ROOT / 'local/lc0/bt4-5000000-fp16.plan'
@@ -52,7 +53,11 @@ def wdl_from_scalar(v: float, draw_anchor: float = 0.5) -> np.ndarray:
     return wdl
 
 
-def load_exclude_keys(exclude_bin: Path | None = None, existing_dir: Path | None = None) -> set[bytes]:
+def load_exclude_keys(
+    exclude_bin: Path | None = None,
+    existing_dir: Path | None = None,
+    extra_dirs: Sequence[Path] | None = None,
+) -> set[bytes]:
     """Load 16-byte canonical position keys to exclude and/or already present on disk."""
     keys: set[bytes] = set()
     if exclude_bin is not None and exclude_bin.exists():
@@ -60,9 +65,15 @@ def load_exclude_keys(exclude_bin: Path | None = None, existing_dir: Path | None
         n = (len(raw) // 16) * 16
         for off in range(0, n, 16):
             keys.add(raw[off:off + 16])
+    dirs_to_scan: list[Path] = []
     if existing_dir is not None and existing_dir.exists():
+        dirs_to_scan.append(existing_dir)
+    for d in extra_dirs or ():
+        if d is not None and d.exists() and d not in dirs_to_scan:
+            dirs_to_scan.append(d)
+    for scan_dir in dirs_to_scan:
         for split in ('train', 'val', 'test'):
-            for shard in sorted(existing_dir.glob(f'{split}-*.npy')):
+            for shard in sorted(scan_dir.glob(f'{split}-*.npy')):
                 arr = np.load(shard, mmap_mode='r', allow_pickle=False)
                 for row_key in arr['key']:
                     keys.add(bytes(row_key))
@@ -87,6 +98,44 @@ def _safe_board_history(rec: dict) -> tuple[chess.Board, list[HistoryEntry]]:
 
 def iter_input_records(paths: Sequence[Path], only_full: bool = False) -> Iterator[dict]:
     """Yield normalized position records from self-play ``.jsonl`` and/or ``.fen`` inputs."""
+    cursor_fen: str | None = None
+    cursor_moves: list[str] = []
+    cursor_board: chess.Board | None = None
+    cursor_counts: Counter | None = None
+    cursor_frames: list[tuple[chess.Board, bool]] = []
+
+    def _advance_cursor(fen: str, moves: list[str]) -> tuple[chess.Board, list[HistoryEntry]]:
+        nonlocal cursor_fen, cursor_moves, cursor_board, cursor_counts, cursor_frames
+        if (
+            cursor_board is not None
+            and cursor_counts is not None
+            and fen == cursor_fen
+            and len(moves) >= len(cursor_moves)
+            and moves[:len(cursor_moves)] == cursor_moves
+        ):
+            start_idx = len(cursor_moves)
+        else:
+            cursor_fen = fen
+            cursor_board = chess.Board(fen)
+            cursor_counts = Counter()
+            k0 = _repetition_key(cursor_board)
+            cursor_counts[k0] += 1
+            cursor_frames = [(cursor_board.copy(stack=False), cursor_counts[k0] >= 2)]
+            start_idx = 0
+
+        for uci in moves[start_idx:]:
+            mv = cursor_board.parse_uci(uci)
+            if cursor_board.is_capture(mv) or cursor_board.piece_type_at(mv.from_square) == chess.PAWN:
+                cursor_counts.clear()
+            cursor_board.push(mv)
+            key = _repetition_key(cursor_board)
+            cursor_counts[key] += 1
+            cursor_frames.append((cursor_board.copy(stack=False), cursor_counts[key] >= 2))
+            if len(cursor_frames) > 8:
+                cursor_frames.pop(0)
+        cursor_moves = list(moves)
+        return cursor_board.copy(stack=False), list(cursor_frames)
+
     for path in paths:
         if not path.exists():
             raise FileNotFoundError(f'Input file not found: {path}')
@@ -100,7 +149,17 @@ def iter_input_records(paths: Sequence[Path], only_full: bool = False) -> Iterat
                     rec = json.loads(s)
                     if only_full and not rec.get('full', True):
                         continue
-                    board, hist = _safe_board_history(rec)
+                    fen = rec.get('fen', chess.STARTING_FEN)
+                    moves = [str(m) for m in (rec.get('moves') or ())]
+                    try:
+                        board, hist = _advance_cursor(fen, moves)
+                    except Exception:
+                        cursor_fen = None
+                        cursor_moves = []
+                        cursor_board = None
+                        cursor_counts = None
+                        cursor_frames = []
+                        board, hist = _safe_board_history(rec)
                     if board.is_game_over() or board.legal_moves.count() > MAX_MOVES:
                         continue
                     sp_pol = {str(u): float(p) for u, p in (rec.get('policy') or []) if float(p) > 0.0}
@@ -153,6 +212,14 @@ def sf_info_to_pv(info: dict, board: chess.Board) -> tuple[str, float, float, np
     return pv[0].uci(), rank, q, wdl
 
 
+def _build_sf_limit(depth: int, nodes: int) -> chess.engine.Limit:
+    eff_depth = int(depth) if int(depth) > 0 else None
+    eff_nodes = int(nodes) if int(nodes) > 0 else None
+    if eff_depth is None and eff_nodes is None:
+        eff_depth = 12
+    return chess.engine.Limit(depth=eff_depth, nodes=eff_nodes)
+
+
 class StockfishPool:
     """Thread-safe pool of persistent single-threaded Stockfish UCI workers."""
 
@@ -188,10 +255,10 @@ class StockfishPool:
                 except Exception:
                     pass
 
-    def _run_eval(self, board: chess.Board, depth: int) -> tuple[str, float, float, np.ndarray] | None:
+    def _run_eval(self, board: chess.Board, depth: int, nodes: int = 0) -> tuple[str, float, float, np.ndarray] | None:
         eng = self._queue.get()
         try:
-            info = eng.analyse(board, chess.engine.Limit(depth=depth))
+            info = eng.analyse(board, _build_sf_limit(depth, nodes))
             return sf_info_to_pv(info, board)
         finally:
             self._queue.put(eng)
@@ -201,10 +268,11 @@ class StockfishPool:
         board: chess.Board,
         depth: int,
         multipv: int,
+        nodes: int = 0,
     ) -> list[tuple[str, float, float, np.ndarray]]:
         eng = self._queue.get()
         try:
-            infos = eng.analyse(board, chess.engine.Limit(depth=depth), multipv=multipv)
+            infos = eng.analyse(board, _build_sf_limit(depth, nodes), multipv=multipv)
             if isinstance(infos, dict):
                 infos = [infos]
             out: list[tuple[str, float, float, np.ndarray]] = []
@@ -220,20 +288,22 @@ class StockfishPool:
         self,
         board: chess.Board,
         depth: int,
+        nodes: int = 0,
     ) -> Future[tuple[str, float, float, np.ndarray] | None]:
         if self._executor is None:
             raise RuntimeError('StockfishPool has no active workers')
-        return self._executor.submit(self._run_eval, board, depth)
+        return self._executor.submit(self._run_eval, board, depth, nodes)
 
     def submit_multipv(
         self,
         board: chess.Board,
         depth: int,
         multipv: int,
+        nodes: int = 0,
     ) -> Future[list[tuple[str, float, float, np.ndarray]]]:
         if self._executor is None:
             raise RuntimeError('StockfishPool has no active workers')
-        return self._executor.submit(self._run_multipv, board, depth, multipv)
+        return self._executor.submit(self._run_multipv, board, depth, multipv, nodes)
 
 
 def build_joint_row(
@@ -284,8 +354,9 @@ def build_joint_row(
     p = p_lc0.copy()
     val_wdl = lc0_wdl.copy()
     if sp_rec is not None and sp_rec.get('has_selfplay', False):
+        w_l = float(np.clip(lc0_policy_weight, 0.0, 1.0))
         sp_policy = sp_rec.get('sp_policy') or {}
-        if sp_policy:
+        if sp_policy and w_l < 1.0:
             p_sp = np.zeros(n, dtype=np.float64)
             for u, prob in sp_policy.items():
                 idx = uci_to_idx.get(u)
@@ -293,42 +364,45 @@ def build_joint_row(
                     p_sp[idx] = float(prob)
             if p_sp.sum() > 0.0:
                 p_sp /= p_sp.sum()
-                w_l = float(np.clip(lc0_policy_weight, 0.0, 1.0))
                 p = w_l * p_lc0 + (1.0 - w_l) * p_sp
 
         sp_q = sp_rec.get('sp_q') or {}
         beta = float(np.clip(mcts_q_blend, 0.0, 1.0))
-        for u, (mq, visits) in sp_q.items():
-            if int(visits) < mcts_q_min_visits:
-                continue
-            idx = uci_to_idx.get(u)
-            if idx is None:
-                continue
-            mq_clamped = float(np.clip(mq, -1.0, 1.0))
-            if qmask[idx]:
-                q[idx] = (1.0 - beta) * q[idx] + beta * mq_clamped
-            else:
-                q[idx] = mq_clamped
-                qmask[idx] = True
+        if beta > 0.0:
+            for u, (mq, visits) in sp_q.items():
+                if int(visits) < mcts_q_min_visits:
+                    continue
+                idx = uci_to_idx.get(u)
+                if idx is None:
+                    continue
+                mq_clamped = float(np.clip(mq, -1.0, 1.0))
+                if qmask[idx]:
+                    q[idx] = (1.0 - beta) * q[idx] + beta * mq_clamped
+                else:
+                    q[idx] = mq_clamped
+                    qmask[idx] = True
 
         # Value WDL blend across Lc0 WDL, self-play root_v, and terminal game_z
-        comp_wdls: list[tuple[float, np.ndarray]] = [(max(0.0, float(lc0_value_weight)), lc0_wdl)]
-        root_v = sp_rec.get('root_v')
-        if root_v is not None and mcts_value_weight > 0.0:
-            comp_wdls.append((float(mcts_value_weight), wdl_from_scalar(float(root_v), draw_anchor=float(lc0_wdl[1])).astype(np.float64)))
-        game_z = sp_rec.get('game_z')
-        if game_z is not None and game_z_weight > 0.0:
-            gz = float(game_z)
-            if gz > 0.5:
-                gz_wdl = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            elif gz < -0.5:
-                gz_wdl = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-            else:
-                gz_wdl = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-            comp_wdls.append((float(game_z_weight), gz_wdl))
-        tot_w = sum(w for w, _ in comp_wdls)
-        if tot_w > 0.0:
-            val_wdl = sum(w * arr for w, arr in comp_wdls) / tot_w
+        if mcts_value_weight <= 0.0 and game_z_weight <= 0.0:
+            val_wdl = lc0_wdl.copy()
+        else:
+            comp_wdls: list[tuple[float, np.ndarray]] = [(max(0.0, float(lc0_value_weight)), lc0_wdl)]
+            root_v = sp_rec.get('root_v')
+            if root_v is not None and mcts_value_weight > 0.0:
+                comp_wdls.append((float(mcts_value_weight), wdl_from_scalar(float(root_v), draw_anchor=float(lc0_wdl[1])).astype(np.float64)))
+            game_z = sp_rec.get('game_z')
+            if game_z is not None and game_z_weight > 0.0:
+                gz = float(game_z)
+                if gz > 0.5:
+                    gz_wdl = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                elif gz < -0.5:
+                    gz_wdl = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                else:
+                    gz_wdl = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                comp_wdls.append((float(game_z_weight), gz_wdl))
+            tot_w = sum(w for w, _ in comp_wdls)
+            if tot_w > 0.0:
+                val_wdl = sum(w * arr for w, arr in comp_wdls) / tot_w
 
     # 3) Optional Stockfish tactical MultiPV override.
     overridden = False
@@ -359,12 +433,14 @@ def build_joint_row(
             sf_p[idxs] = sf_p_sub
             p = alpha * sf_p + (1.0 - alpha) * p
 
+            # Clear unverified Lc0 Q entries so stale tactical blind spots cannot outrank Stockfish MultiPV moves.
+            sf_qmask = np.zeros(n, dtype=bool)
+            sf_q_arr = np.zeros(n, dtype=np.float64)
             for idx, sf_q in zip(idxs, qs):
-                if qmask[idx]:
-                    q[idx] = alpha * sf_q + (1.0 - alpha) * q[idx]
-                else:
-                    q[idx] = sf_q
-                    qmask[idx] = True
+                sf_q_arr[idx] = (alpha * sf_q + (1.0 - alpha) * q[idx]) if qmask[idx] else sf_q
+                sf_qmask[idx] = True
+            q = sf_q_arr
+            qmask = sf_qmask
 
             best_wdl = wdls[int(r_arr.argmax())]
             val_wdl = alpha * best_wdl + (1.0 - alpha) * val_wdl
@@ -411,18 +487,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--out', required=True, type=Path, help='Output shard source directory (e.g. .../selfplay_joint)')
     p.add_argument('--lc0-plan', type=Path, default=DEFAULT_LC0_PLAN)
     p.add_argument('--stockfish', type=Path, default=DEFAULT_STOCKFISH)
-    p.add_argument('--sf-workers', type=int, default=4, help='CPU Stockfish UCI workers (0 disables Stockfish check)')
-    p.add_argument('--sf-depth', type=int, default=12)
+    p.add_argument('--sf-workers', type=int, default=14, help='CPU Stockfish UCI workers (0 disables Stockfish check)')
+    p.add_argument('--sf-depth', type=int, default=16)
+    p.add_argument('--sf-nodes', type=int, default=40000, help='Stockfish eval node cap per position (0 = unlimited)')
     p.add_argument('--sf-override-depth', type=int, default=0, help='Override MultiPV depth (default: sf-depth + 2)')
+    p.add_argument('--sf-override-nodes', type=int, default=150000, help='Stockfish MultiPV node cap per position (0 = unlimited)')
     p.add_argument('--sf-override-multipv', type=int, default=5)
     p.add_argument('--sf-disagree-threshold', type=float, default=0.25)
     p.add_argument('--sf-override-weight', type=float, default=0.75)
     p.add_argument('--sf-temp-cp', type=float, default=100.0)
     p.add_argument('--top-k-q', type=int, default=12)
     p.add_argument('--full-action-max-legal', type=int, default=24)
-    p.add_argument('--chunk-size', type=int, default=64)
+    p.add_argument('--chunk-size', type=int, default=128)
+    p.add_argument('--pipeline-depth', type=int, default=3, help='In-flight chunks overlapping GPU BT4 with CPU Stockfish')
     p.add_argument('--shard-size', type=int, default=16384)
     p.add_argument('--exclude-keys', type=Path, default=None, help='Optional 16B BLAKE2b exclusion key file')
+    p.add_argument('--extra-dedup-dir', nargs='*', type=Path, default=None,
+                   help='Additional shard directories whose keys are excluded without writing into them')
     p.add_argument('--dedup-existing', dest='dedup_existing', action='store_true', default=True)
     p.add_argument('--no-dedup-existing', dest='dedup_existing', action='store_false')
     p.add_argument('--lc0-policy-weight', type=float, default=0.65)
@@ -448,7 +529,7 @@ def main(argv: Sequence[str] | None = None):
 
     override_depth = args.sf_override_depth if args.sf_override_depth > 0 else (args.sf_depth + 2)
     existing_dir = args.out if args.dedup_existing else None
-    seen_keys = load_exclude_keys(args.exclude_keys, existing_dir)
+    seen_keys = load_exclude_keys(args.exclude_keys, existing_dir, extra_dirs=args.extra_dedup_dir)
     initial_excluded = len(seen_keys)
 
     writer = ShardWriter(args.out, shard_size=args.shard_size)
@@ -464,20 +545,26 @@ def main(argv: Sequence[str] | None = None):
         sum_n_legal=0,
     )
     t0 = time.perf_counter()
+    pipeline_depth = max(1, int(args.pipeline_depth))
+    stage_a: deque[tuple[list[dict], list[dict], list[Future]]] = deque()
+    stage_b: deque[tuple[list[dict], list[dict], dict[int, Future]]] = deque()
+    last_logged = 0
 
-    def _process_chunk(chunk: list[dict], sf_pool: StockfishPool):
+    def _submit_chunk(chunk: list[dict], sf_pool: StockfishPool):
         histories = [item['history'] for item in chunk]
-        extras = []
-        for item in chunk:
-            cand = sorted(item['sp_policy'].items(), key=lambda kv: -kv[1])[:max(4, args.top_k_q)]
-            ext = {u for u, _ in cand}
-            ext.update(u for u, (_q, vis) in item['sp_q'].items() if int(vis) >= args.mcts_q_min_visits)
-            extras.append(sorted(ext))
+        extras: list[list[str]] | None = None
+        if not (args.lc0_policy_weight >= 1.0 and args.mcts_q_blend <= 0.0):
+            extras = []
+            for item in chunk:
+                cand = sorted(item['sp_policy'].items(), key=lambda kv: -kv[1])[:max(4, args.top_k_q)]
+                ext = {u for u, _ in cand}
+                ext.update(u for u, (_q, vis) in item['sp_q'].items() if int(vis) >= args.mcts_q_min_visits)
+                extras.append(sorted(ext))
 
         sf_eval_futs: list[Future] = []
         if args.sf_workers > 0:
             for item in chunk:
-                sf_eval_futs.append(sf_pool.submit_eval(item['board'], args.sf_depth))
+                sf_eval_futs.append(sf_pool.submit_eval(item['board'], args.sf_depth, nodes=args.sf_nodes))
 
         # Main thread runs GPU BT4 Pass-1 + Pass-2 concurrently with CPU Stockfish workers.
         lc0_results = teacher.label_positions_with_1ply_q(
@@ -486,55 +573,84 @@ def main(argv: Sequence[str] | None = None):
             top_k_q=args.top_k_q,
             full_action_max_legal=args.full_action_max_legal,
         )
+        stage_a.append((chunk, lc0_results, sf_eval_futs))
 
-        override_futs: dict[int, Future] = {}
-        if args.sf_workers > 0:
-            for idx, (fut, lc0_res) in enumerate(zip(sf_eval_futs, lc0_results)):
-                sf_eval = fut.result()
-                if sf_eval is None:
-                    continue
-                stats['sf_checked'] += 1
-                _, _, sf_q, _ = sf_eval
-                wdl = lc0_res['wdl']
-                lc0_v = float(wdl[0] - wdl[2])
-                if abs(lc0_v - float(sf_q)) > args.sf_disagree_threshold:
-                    override_futs[idx] = sf_pool.submit_multipv(
-                        chunk[idx]['board'],
-                        override_depth,
-                        args.sf_override_multipv,
-                    )
+    def _drain_stage_a(sf_pool: StockfishPool, block: bool):
+        while stage_a:
+            if not block and not all(f.done() for f in stage_a[0][2]):
+                break
+            c_chunk, lc0_results, sf_eval_futs = stage_a.popleft()
+            override_futs: dict[int, Future] = {}
+            if args.sf_workers > 0:
+                for idx, (fut, lc0_res) in enumerate(zip(sf_eval_futs, lc0_results)):
+                    sf_eval = fut.result()
+                    if sf_eval is None:
+                        continue
+                    stats['sf_checked'] += 1
+                    _, _, sf_q, _ = sf_eval
+                    wdl = lc0_res['wdl']
+                    lc0_v = float(wdl[0] - wdl[2])
+                    if abs(lc0_v - float(sf_q)) > args.sf_disagree_threshold:
+                        override_futs[idx] = sf_pool.submit_multipv(
+                            c_chunk[idx]['board'],
+                            override_depth,
+                            args.sf_override_multipv,
+                            nodes=args.sf_override_nodes,
+                        )
+            stage_b.append((c_chunk, lc0_results, override_futs))
+            if block:
+                block = False
 
-        for idx, (item, lc0_res) in enumerate(zip(chunk, lc0_results)):
-            ov_pvs = override_futs[idx].result() if idx in override_futs else None
-            row, rstats = build_joint_row(
-                item['board'],
-                lc0_res,
-                sp_rec=item,
-                sf_override_pvs=ov_pvs,
-                lc0_policy_weight=args.lc0_policy_weight,
-                lc0_value_weight=args.lc0_value_weight,
-                mcts_value_weight=args.mcts_value_weight,
-                game_z_weight=args.game_z_weight,
-                mcts_q_min_visits=args.mcts_q_min_visits,
-                mcts_q_blend=args.mcts_q_blend,
-                sf_override_weight=args.sf_override_weight,
-                sf_temp_cp=args.sf_temp_cp,
-            )
-            split = split_for_key(bytes(row['key']))
-            writer.add(split, row)
-            stats['written'] += 1
-            if rstats['overridden']:
-                stats['sf_overridden'] += 1
-            if rstats['full_action']:
-                stats['full_action_count'] += 1
-            stats['sum_q_covered'] += rstats['q_covered']
-            stats['sum_n_legal'] += rstats['n_legal']
+    def _drain_stage_b(block: bool):
+        nonlocal last_logged
+        while stage_b:
+            if not block and not all(f.done() for f in stage_b[0][2].values()):
+                break
+            c_chunk, lc0_results, override_futs = stage_b.popleft()
+            for idx, (item, lc0_res) in enumerate(zip(c_chunk, lc0_results)):
+                ov_pvs = override_futs[idx].result() if idx in override_futs else None
+                row, rstats = build_joint_row(
+                    item['board'],
+                    lc0_res,
+                    sp_rec=item,
+                    sf_override_pvs=ov_pvs,
+                    lc0_policy_weight=args.lc0_policy_weight,
+                    lc0_value_weight=args.lc0_value_weight,
+                    mcts_value_weight=args.mcts_value_weight,
+                    game_z_weight=args.game_z_weight,
+                    mcts_q_min_visits=args.mcts_q_min_visits,
+                    mcts_q_blend=args.mcts_q_blend,
+                    sf_override_weight=args.sf_override_weight,
+                    sf_temp_cp=args.sf_temp_cp,
+                )
+                split = split_for_key(bytes(row['key']))
+                writer.add(split, row)
+                stats['written'] += 1
+                if rstats['overridden']:
+                    stats['sf_overridden'] += 1
+                if rstats['full_action']:
+                    stats['full_action_count'] += 1
+                stats['sum_q_covered'] += rstats['q_covered']
+                stats['sum_n_legal'] += rstats['n_legal']
+
+            if stats['written'] - last_logged >= max(args.chunk_size, 256):
+                last_logged = stats['written']
+                el = max(1e-3, time.perf_counter() - t0)
+                fa = 100.0 * stats['full_action_count'] / max(1, stats['written'])
+                ov = 100.0 * stats['sf_overridden'] / max(1, stats['sf_checked'])
+                print(
+                    f"[relabel_joint] written={stats['written']} dup={stats['skipped_dup']} "
+                    f"rate={stats['written'] / el:.1f} pos/s sf_override={ov:.1f}% full_action={fa:.1f}%",
+                    flush=True,
+                )
+            if block:
+                block = False
 
     try:
         with StockfishPool(args.stockfish, args.sf_workers) as sf_pool:
             chunk: list[dict] = []
             for rec in iter_input_records(args.input, only_full=args.only_full):
-                if args.max_positions > 0 and stats['written'] + len(chunk) >= args.max_positions:
+                if args.max_positions > 0 and stats['written'] + sum(len(x[0]) for x in stage_a) + sum(len(x[0]) for x in stage_b) + len(chunk) >= args.max_positions:
                     break
                 k = position_key(rec['board'])
                 if k in seen_keys:
@@ -544,20 +660,22 @@ def main(argv: Sequence[str] | None = None):
                 rec['key'] = k
                 chunk.append(rec)
                 if len(chunk) >= args.chunk_size:
-                    _process_chunk(chunk, sf_pool)
-                    chunk.clear()
-                    if stats['written'] % max(args.chunk_size, 256) == 0:
-                        el = max(1e-3, time.perf_counter() - t0)
-                        fa = 100.0 * stats['full_action_count'] / max(1, stats['written'])
-                        ov = 100.0 * stats['sf_overridden'] / max(1, stats['sf_checked'])
-                        print(
-                            f"[relabel_joint] written={stats['written']} dup={stats['skipped_dup']} "
-                            f"rate={stats['written'] / el:.1f} pos/s sf_override={ov:.1f}% full_action={fa:.1f}%",
-                            flush=True,
-                        )
+                    if len(stage_b) >= pipeline_depth:
+                        _drain_stage_b(block=True)
+                    if len(stage_a) >= pipeline_depth:
+                        _drain_stage_a(sf_pool, block=True)
+                    _submit_chunk(chunk, sf_pool)
+                    chunk = []
+                    _drain_stage_a(sf_pool, block=False)
+                    _drain_stage_b(block=False)
             if chunk:
-                _process_chunk(chunk, sf_pool)
-                chunk.clear()
+                _submit_chunk(chunk, sf_pool)
+                chunk = []
+            while stage_a:
+                _drain_stage_a(sf_pool, block=True)
+                _drain_stage_b(block=False)
+            while stage_b:
+                _drain_stage_b(block=True)
     finally:
         teacher.close()
 
@@ -578,6 +696,9 @@ def main(argv: Sequence[str] | None = None):
         lc0_plan=str(args.lc0_plan),
         sf_workers=args.sf_workers,
         sf_depth=args.sf_depth,
+        sf_nodes=args.sf_nodes,
+        sf_override_depth=override_depth,
+        sf_override_nodes=args.sf_override_nodes,
         top_k_q=args.top_k_q,
     )
     writer.close(provenance={'last_run': last_run})

@@ -1,35 +1,28 @@
-# Evaluation
+# V3 evaluation
 
-## Playing strength vs. Stockfish 18
+## Local playing strength against Stockfish 18
 
-NeuroChess (INT8 TensorRT engine) was tested against Stockfish 18 (`Threads=1`, 64 MB transposition table, `Skill Level 20`) using color-paired openings (each opening played twice with colors reversed). NeuroChess used batch size 16, `--q-prior-beta 2`, and a 32,768-entry evaluation cache.
+The local matches used the V3 EMA checkpoint with INT8 TensorRT. Each budget combination used 32 openings with reversed colors for 64 games. NeuroChess used batch size 32, `--q-prior-beta 2`, and a 32,768-entry cache. Stockfish 18 used one thread, a 64 MB hash, and full strength.
 
-### Scaling with simulation budget
-
-| NeuroChess simulations / move | Games | Equal-score Stockfish 18 budget | 90% paired bootstrap interval |
-|---:|---:|---:|---:|
-| 256 | 64 | 1,602 nodes / move | 1,210–1,996 nodes |
-| 2,048 | 64 | 4,685 nodes / move | 3,811–5,860 nodes |
-| 8,192 | 128 | 7,981 nodes / move | 5,782–10,361 nodes |
-
-### Match scores at 8,192 simulations (128 games)
-
-| Stockfish 18 budget | Opening pairs | NeuroChess score |
+| NeuroChess simulations per move | Stockfish 18 nodes per move | NeuroChess score |
 |---:|---:|---:|
-| 4,000 nodes / move | 20 | 61.3% |
-| 8,000 nodes / move | 16 | 51.6% |
-| 16,000 nodes / move | 12 | 43.8% |
-| 32,000 nodes / move | 16 | 20.3% |
+| 2,048 | 1,000 | 90.6% |
+| 2,048 | 2,000 | 87.5% |
+| 2,048 | 4,000 | 70.3% |
+| 2,048 | 8,000 | 44.5% |
+| 4,096 | 16,000 | 30.5% |
+| 4,096 | 64,000 | 26.6% |
+| 8,192 | 64,000 | 24.2% |
 
-At lower search budgets, NeuroChess scored 66.7% / 43.8% / 12.5% against 1,000 / 2,000 / 4,000 Stockfish nodes at 256 simulations, and 84.4% / 50.0% / 34.4% / 12.5% against 2,000 / 4,000 / 8,000 / 16,000 Stockfish nodes at 2,048 simulations.
+At 2,048 simulations, linear interpolation of match score against log Stockfish nodes puts the 50% crossover at **6,906 nodes per move**. For the higher simulation budgets, the lowest tested Stockfish budget already yielded a score below 50%. Assuming score decreases as the opponent budget increases, the observed upper bounds are **16,000 nodes** at 4,096 simulations and **64,000 nodes** at 8,192 simulations.
 
-## Move latency
+## Calibrated reference
 
-A fixed-work benchmark compared the native C++ engine against the Python search runtime across 12 positions using TensorRT and 8,192 simulations per position on an NVIDIA RTX 4060 Laptop GPU:
+At 4,096 simulations versus 16,000 Stockfish nodes, the external series scored 57.8% and the local series scored 30.5%. Converting both scores to Elo differences with `400 × log10(score / (1 − score))` gives a local-minus-external offset of **−198.1 Elo**. Applying that fixed offset to the completed external 8,192-simulation games gives:
 
-| Runtime | Median | P95 |
-|---|---:|---:|
-| Native C++ | 1.65 s | 2.19 s |
-| Python | 1.90 s | 2.40 s |
+| Stockfish nodes per move | External score | Score after calibration |
+|---:|---:|---:|
+| 16,000 | 60.2% | 32.6% |
+| 32,000 | 46.1% | 21.5% |
 
-The native C++ runtime was 1.15x faster at median move time, and both runtimes selected the same move on 11 of 12 positions.
+Applying that fixed offset to the completed external 8,192-simulation games gives a **reference upper bound of 16,000 nodes** at 8,192 simulations. This single-anchor adjustment combines differences in opponent version, openings, and runtime. Its use at 8,192 simulations assumes the offset carries across budgets. The local match results above supply the measured points and local bounds.

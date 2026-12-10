@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import asdict
 import json
 import math
@@ -87,6 +88,45 @@ def wsd_lr_multiplier(step: int, total_steps: int, warmup: int, decay_fraction: 
         return 1.0
     progress = min(1.0, float(step - decay_start) / float(max(1, total_steps - decay_start)))
     return 1.0 - (1.0 - min_lr_ratio) * progress
+
+
+def compute_val_score(
+    report: dict[str, dict],
+    weights: dict[str, float] | None = None,
+    mode: str = 'equal',
+    ignore_value_sources: Iterable[str] = (),
+) -> float:
+    """Aggregate per-source validation scores (`policy + 0.5*q + value`).
+
+    - ``equal``: unweighted mean across all eligible sources.
+    - ``mixture``: weighted mean using ``weights`` (normalized over eligible sources),
+      falling back to ``equal`` if no eligible source has a positive weight.
+    - ``ignore_value_sources``: exclude ``value`` from the score for listed sources
+      (e.g. ``('lichess_puzzles',)`` where one-hot WDL spikes add selection noise).
+    """
+    ignore_val = set(ignore_value_sources or ())
+    eligible: list[tuple[str, float]] = []
+    for src, res in report.items():
+        m = res.get('metrics', {})
+        if m.get('policy') is None:
+            continue
+        if src in ignore_val:
+            eligible.append((src, float(m['policy']) + 0.5 * float(m.get('q') or 0.0)))
+        elif m.get('value') is not None:
+            eligible.append((src, float(m['policy']) + 0.5 * float(m.get('q') or 0.0) + float(m['value'])))
+    if not eligible:
+        return float('inf')
+    if mode == 'mixture' and weights:
+        w_sum = 0.0
+        v_sum = 0.0
+        for src, sc in eligible:
+            w = float(weights.get(src, 0.0))
+            if w > 0.0:
+                w_sum += w
+                v_sum += w * sc
+        if w_sum > 0.0:
+            return v_sum / w_sum
+    return sum(sc for _, sc in eligible) / len(eligible)
 
 
 def atomic_torch_save(payload: dict, path: Path):
@@ -198,11 +238,15 @@ class _CompiledTrainEncoder:
 
 def _update_ema(ema_state: dict[str, torch.Tensor], model: NeuroChessModel, decay: float):
     with torch.no_grad():
+        bufs: list[torch.Tensor] = []
+        vals: list[torch.Tensor] = []
         for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
-            buf = ema_state[name]
-            buf.lerp_(param.detach().float(), 1.0 - decay)
+            bufs.append(ema_state[name])
+            vals.append(param.detach().float())
+        if bufs:
+            torch._foreach_lerp_(bufs, vals, 1.0 - decay)
 
 
 def _export_lean_checkpoint(model: NeuroChessModel, override_weights: dict[str, torch.Tensor] | None = None) -> dict:
@@ -277,6 +321,24 @@ def main():
     p.add_argument('--save-every', type=int, default=500)
     p.add_argument('--log-every', type=int, default=10)
     p.add_argument('--val-limit', type=int, default=2048)
+    p.add_argument(
+        '--val-score-mode',
+        choices=('equal', 'mixture'),
+        default='equal',
+        help='How to aggregate per-source validation losses for best/best-ema selection',
+    )
+    p.add_argument(
+        '--q-loss-weighting',
+        choices=('uniform', 'policy'),
+        default='uniform',
+        help='Per-move Q-loss weighting during training (uniform or 0.5*policy+0.5*uniform)',
+    )
+    p.add_argument(
+        '--val-ignore-puzzle-value',
+        action='store_true',
+        default=False,
+        help='Ignore lichess_puzzles WDL value loss in validation checkpoint selection',
+    )
     p.add_argument('--seed', type=int, default=42)
     args = p.parse_args()
 
@@ -481,10 +543,14 @@ def main():
             optimizer_groups=opt_counts,
             sources={n: dict(rows=pool.total, weight=mixture.base_weights[n], max_epochs=pool.max_epochs)
                      for n, pool in mixture.pools.items()},
+            q_loss_weighting=args.q_loss_weighting,
+            val_ignore_puzzle_value=bool(args.val_ignore_puzzle_value),
             model_config=asdict(model.config),
         )
         _write_json_atomic(out_dir / 'run.json', run_info)
         print(json.dumps(run_info, indent=2), flush=True)
+
+        ignore_val_sources = ('lichess_puzzles',) if args.val_ignore_puzzle_value else ()
 
         def _run_validation(cur_step: int):
             nonlocal best_val_score, best_ema_score
@@ -493,35 +559,38 @@ def main():
             prev_phase = current_phase
             _update_status('validating')
             report = {}
-            scores = []
             for src, rows in val_sets.items():
                 res = evaluate_source(model, rows, src, args.microbatch, amp_dtype)
                 report[src] = res
-                m = res['metrics']
-                if m['policy'] is not None and m['value'] is not None:
-                    scores.append(m['policy'] + 0.5 * (m['q'] or 0.0) + m['value'])
-            mean_score = sum(scores) / len(scores) if scores else float('inf')
-            rec = dict(step=cur_step, score=mean_score, sources=report, at=time.time())
+            mean_score = compute_val_score(
+                report,
+                mixture.base_weights,
+                mode=args.val_score_mode,
+                ignore_value_sources=ignore_val_sources,
+            )
+            rec = dict(step=cur_step, score=mean_score, score_mode=args.val_score_mode, sources=report, at=time.time())
             if mean_score < best_val_score:
                 best_val_score = mean_score
                 atomic_torch_save(_export_lean_checkpoint(model), out_dir / 'best.pt')
                 rec['new_best'] = True
 
+            ema_mean = None
             if ema_state is not None:
                 saved_params = {n: p.detach().clone() for n, p in model.named_parameters() if n in ema_state}
                 with torch.no_grad():
                     for n, p in model.named_parameters():
                         if n in ema_state:
                             p.copy_(ema_state[n].to(p.dtype))
-                ema_scores = []
                 ema_report = {}
                 for src, rows in val_sets.items():
                     res = evaluate_source(model, rows, src, args.microbatch, amp_dtype)
                     ema_report[src] = res
-                    m = res['metrics']
-                    if m['policy'] is not None and m['value'] is not None:
-                        ema_scores.append(m['policy'] + 0.5 * (m['q'] or 0.0) + m['value'])
-                ema_mean = sum(ema_scores) / len(ema_scores) if ema_scores else float('inf')
+                ema_mean = compute_val_score(
+                    ema_report,
+                    mixture.base_weights,
+                    mode=args.val_score_mode,
+                    ignore_value_sources=ignore_val_sources,
+                )
                 rec['ema_score'] = ema_mean
                 rec['ema_sources'] = ema_report
                 if ema_mean < best_ema_score:
@@ -536,7 +605,14 @@ def main():
 
             with (out_dir / 'validation.jsonl').open('a') as f:
                 f.write(json.dumps(rec) + '\n')
-            print(f'[val step={cur_step}] score={mean_score:.4f} best={best_val_score:.4f}', flush=True)
+            if ema_mean is not None:
+                print(
+                    f'[val step={cur_step}] score={mean_score:.4f} best={best_val_score:.4f} '
+                    f'| ema={ema_mean:.4f} best_ema={best_ema_score:.4f} ({args.val_score_mode})',
+                    flush=True,
+                )
+            else:
+                print(f'[val step={cur_step}] score={mean_score:.4f} best={best_val_score:.4f}', flush=True)
             _update_status(prev_phase)
 
         def _save_resume(next_batch):
@@ -616,15 +692,21 @@ def main():
                     b = {k: v.to('cuda', non_blocking=True) for k, v in blk['batch'].items()}
                     with torch.autocast('cuda', dtype=amp_dtype, enabled=amp_dtype != torch.float32):
                         out = model.forward_train(b['tokens'], b['meta'], b['moves'])
-                        terms = joint_terms(out, b, label_smoothing=args.label_smoothing)
+                        terms = joint_terms(
+                            out,
+                            b,
+                            label_smoothing=args.label_smoothing,
+                            q_weighting=args.q_loss_weighting,
+                        )
                         loss = weighted_loss(terms, b, current['denominators'])
-                    if not torch.isfinite(loss.detach()):
-                        raise FloatingPointError(f'Non-finite loss at step {step}')
                     scaler.scale(loss).backward()
                     losses_acc.add_(torch.stack([
                         (terms[h].detach() * b[h + '_weight']).sum() / max(current['denominators'][h], 1.0)
                         for h in ('policy', 'q', 'value')
                     ]))
+
+                if not torch.isfinite(losses_acc).all():
+                    raise FloatingPointError(f'Non-finite loss at step {step}')
 
                 for opt in optimizers:
                     scaler.unscale_(opt)

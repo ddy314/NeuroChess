@@ -1,6 +1,21 @@
 # Training
 
-NeuroChess was trained in four stages across human games, Stockfish analysis, ChessBench positions, and Syzygy endgame tablebases.
+## V3
+
+The V3 release uses the best exponential moving average (EMA) checkpoint, selected at step 13,750 of a 15,000-step continuation run. The run used FP8 training on an NVIDIA RTX 4060 Laptop GPU, microbatches of 64, and an effective batch size of 2,048.
+
+| V3 training source | Sampling weight |
+|---|---:|
+| Lichess evaluation positions | 46% |
+| Leela Chess Zero positions | 28% |
+| Lichess games | 9% |
+| Syzygy endgames | 6.5% |
+| ChessBench | 6% |
+| Lichess puzzles | 4.5% |
+
+## Foundation training
+
+The foundation model was trained in four stages across human games, Stockfish analysis, ChessBench positions, and Syzygy endgame tablebases.
 
 ## Training stages
 
@@ -40,5 +55,3 @@ Evaluated on held-out validation splits at the end of joint training:
 | Replay positions | 46.4% | 0.142 | 0.133 |
 | 7-piece Syzygy endgames | 94.9% | 0.114 | 0.157 |
 | 6-piece Syzygy endgames | 95.4% | 0.064 | 0.106 |
-
-The released weights are available on the [release page](https://github.com/ddy314/NeuroChess/releases/tag/model-v1).

@@ -37,6 +37,36 @@ _RE_RELABEL_DONE = re.compile(
     r'\|\s*sf_override=([0-9.]+)%\s*\|\s*full_action=([0-9.]+)%'
 )
 _RE_ROUND_HEADER = re.compile(r'===\s*Round\s+(\d+)/(\d+):\s*(.+?)\s*===')
+_RAW_LINE_COUNT_CACHE: dict[Path, tuple[int, int, int]] = {}
+
+
+def _count_file_lines_cached(path: Path) -> int | None:
+    """Count newline-delimited records with (mtime_ns, size) caching."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cached = _RAW_LINE_COUNT_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    count = 0
+    last_byte = b''
+    try:
+        with path.open('rb') as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                count += chunk.count(b'\n')
+                last_byte = chunk[-1:]
+    except OSError:
+        return None
+    if st.st_size > 0 and last_byte != b'\n':
+        count += 1
+    if len(_RAW_LINE_COUNT_CACHE) >= 16:
+        _RAW_LINE_COUNT_CACHE.clear()
+    _RAW_LINE_COUNT_CACHE[path] = (st.st_mtime_ns, st.st_size, count)
+    return count
 
 
 def parse_selfplay_log(lines: list[str]) -> dict:
@@ -187,9 +217,12 @@ def _read_recent_selfplay_tail(raw_dir: Path, max_bytes: int = 196608, max_games
             cur = [rec]
             continue
         prev = cur[-1]
+        prev_moves = prev.get('moves', [])
+        rec_moves = rec.get('moves', [])
         same_game = (
             rec.get('fen') == prev.get('fen')
-            and len(rec.get('moves', [])) == len(prev.get('moves', [])) + 1
+            and len(rec_moves) > len(prev_moves)
+            and rec_moves[:len(prev_moves)] == prev_moves
         )
         if same_game:
             cur.append(rec)
@@ -255,17 +288,22 @@ def build_selfplay_snapshot(work_dir: Path, include_gpu: bool = True) -> dict:
     """Assemble live self-play & joint-loop snapshot from ``work_dir``."""
     work_dir = Path(work_dir)
     state = _read_json_safe(work_dir / 'loop_state.json') or {}
-    log_lines = _read_log_tail(work_dir / 'loop.log', max_lines=400)
+    log_lines = _read_log_tail(work_dir / 'loop.log', max_lines=1000, max_bytes=262144)
     parsed = parse_selfplay_log(log_lines)
 
     current_round = state.get('current_round') or parsed.get('active_round')
     train_status = None
     train_metrics: list[dict] = []
+    current_raw_lines: int | None = None
     if current_round is not None:
         rdir = work_dir / 'train' / f'round_{int(current_round):03d}'
         if rdir.exists():
             train_status = _read_json_safe(rdir / 'status.json')
             train_metrics = _downsample_series(_read_jsonl_safe(rdir / 'metrics.jsonl'), max_points=400)
+        raw_base = work_dir / 'raw' / f'round_{int(current_round):03d}.jsonl'
+        raw_target = raw_base if raw_base.exists() else raw_base.with_suffix('.jsonl.tmp')
+        if raw_target.exists():
+            current_raw_lines = _count_file_lines_cached(raw_target)
 
     sp_manifest = _read_json_safe(work_dir / 'dataset' / 'selfplay_joint' / 'manifest.json')
     raw_tail = _read_recent_selfplay_tail(work_dir / 'raw')
@@ -279,6 +317,7 @@ def build_selfplay_snapshot(work_dir: Path, include_gpu: bool = True) -> dict:
         parsed=parsed,
         train_status=train_status,
         train_metrics=train_metrics,
+        current_raw_lines=current_raw_lines,
         selfplay_manifest=sp_manifest,
         raw_tail=raw_tail,
         gpu=query_gpu_telemetry() if include_gpu else None,
@@ -641,10 +680,6 @@ function render(snap) {
 
   const sp = parsed.selfplay_latest;
   if (sp) {
-    const g = sp.games || 0, tg = sp.total_games || cfg.games_per_round || g || 1;
-    const pct = Math.min(100, Math.max(0, (g / Math.max(1, tg)) * 100));
-    $('prog-bar').style.width = pct.toFixed(1) + '%';
-    $('prog-left').innerHTML = `Self-Play 对局: <b>${g} / ${tg}</b> (${pct.toFixed(1)}%) · 局面数 <b>${fmtInt(sp.positions)}</b>`;
     $('kpi-sps').textContent = `${fmtInt(sp.sims_per_sec)} sims/s`;
     $('kpi-sps-sub').textContent = `${fmtNum(sp.pos_per_sec, 1)} pos/s · ${fmtInt(sp.sims)} sims`;
     if (sp.wins_w != null) {
@@ -652,12 +687,11 @@ function render(snap) {
       $('kpi-wdl-sub').textContent = `resigns ${sp.resigns} · ${fmtInt(sp.positions)} pos`;
     }
   } else {
-    $('prog-bar').style.width = '0%';
-    $('prog-left').innerHTML = `当前阶段: <b>${stage}</b>`;
     $('kpi-sps').textContent = '—';
+    $('kpi-sps-sub').textContent = 'pos/s · fast+full MCTS';
     $('kpi-wdl').textContent = '—';
+    $('kpi-wdl-sub').textContent = 'resigns · avg plies';
   }
-  $('prog-right').innerHTML = `模式: <b>${cfg.mode || '—'}</b> · 并发 <b>${cfg.concurrency || '—'}</b> · Batch <b>${cfg.batch || '—'}</b>`;
 
   const rel = parsed.relabel_latest;
   if (rel) {
@@ -669,13 +703,64 @@ function render(snap) {
   }
 
   const ts = snap.train_status;
+  const trnMetrics = (snap.train_metrics || [])
+    .map(m => ({ ...m, loss: m.total ?? m.loss }))
+    .filter(m => m.loss != null);
+  const totalSteps = ts ? (ts.target_steps ?? ts.total_steps ?? cfg.train_steps) : cfg.train_steps;
+  const posPerSec = ts ? (ts.pos_per_sec ?? ts.samples_per_sec) : null;
   if (ts && ts.step != null) {
-    $('kpi-trn').textContent = `${ts.step} / ${ts.total_steps || '—'}`;
-    $('kpi-trn-sub').textContent = `loss ${fmtNum(ts.loss, 3)} · ${fmtInt(ts.samples_per_sec)} samp/s`;
+    const latestMetric = trnMetrics.length ? trnMetrics[trnMetrics.length - 1] : null;
+    const curLoss = ts.loss ?? (latestMetric ? latestMetric.loss : null);
+    $('kpi-trn').textContent = `${ts.step} / ${totalSteps ?? '—'}`;
+    $('kpi-trn-sub').textContent = `loss ${fmtNum(curLoss, 3)} · ${fmtInt(posPerSec)} pos/s`;
   } else {
     $('kpi-trn').textContent = '—';
     $('kpi-trn-sub').textContent = '未在训练阶段';
   }
+
+  if (stage === 'relabel') {
+    if (rel) {
+      const rawTotal = snap.current_raw_lines;
+      const doneN = (rel.written || 0) + (rel.dup || 0);
+      const pct = rawTotal ? Math.min(100, Math.max(0, (doneN / Math.max(1, rawTotal)) * 100)) : 0;
+      $('prog-bar').style.width = (rawTotal ? pct : (rel.done ? 100 : 15)).toFixed(1) + '%';
+      $('prog-left').innerHTML =
+        `Relabel 标注: <b>${fmtInt(rel.written)}</b>` +
+        `${rawTotal ? ' / ' + fmtInt(rawTotal) + ' (' + pct.toFixed(1) + '%)' : ''}` +
+        ` · ${fmtNum(rel.pos_per_sec, 1)} pos/s · dup ${fmtInt(rel.dup || 0)}`;
+    } else {
+      $('prog-bar').style.width = '0%';
+      $('prog-left').innerHTML = 'Relabel 标注: 启动 Lc0 BT4 + Stockfish 池...';
+    }
+  } else if (stage === 'train') {
+    if (ts && ts.step != null) {
+      const denom = Math.max(1, Number(totalSteps || 1));
+      const pct = Math.min(100, Math.max(0, (ts.step / denom) * 100));
+      $('prog-bar').style.width = pct.toFixed(1) + '%';
+      $('prog-left').innerHTML = `训练进度: <b>${ts.step} / ${totalSteps ?? '—'}</b> (${pct.toFixed(1)}%) · ${fmtInt(posPerSec)} pos/s`;
+    } else {
+      $('prog-bar').style.width = '0%';
+      $('prog-left').innerHTML = '训练阶段: 初始化模型与编译中...';
+    }
+  } else if (stage === 'export') {
+    $('prog-bar').style.width = '100%';
+    $('prog-left').innerHTML = 'Export 阶段: 正在构建 TensorRT INT8 引擎...';
+  } else if (stage === 'gate') {
+    $('prog-bar').style.width = '100%';
+    $('prog-left').innerHTML = 'Elo Gate 阶段: 正在与基线对弈验证...';
+  } else if (stage === 'done') {
+    $('prog-bar').style.width = '100%';
+    $('prog-left').innerHTML = `全部 <b>${totRounds}</b> 轮已完成`;
+  } else if (sp) {
+    const g = sp.games || 0, tg = sp.total_games || cfg.games_per_round || g || 1;
+    const pct = Math.min(100, Math.max(0, (g / Math.max(1, tg)) * 100));
+    $('prog-bar').style.width = pct.toFixed(1) + '%';
+    $('prog-left').innerHTML = `Self-Play 对局: <b>${g} / ${tg}</b> (${pct.toFixed(1)}%) · 局面数 <b>${fmtInt(sp.positions)}</b>`;
+  } else {
+    $('prog-bar').style.width = '0%';
+    $('prog-left').innerHTML = `Self-Play 对局: 0 / ${cfg.games_per_round || '—'} (等待首批对局完成...)`;
+  }
+  $('prog-right').innerHTML = `模式: <b>${cfg.mode || '—'}</b> · 并发 <b>${cfg.concurrency || '—'}</b> · Batch <b>${cfg.batch || '—'}</b>`;
 
   const gpu = snap.gpu;
   if (gpu) {
@@ -691,7 +776,6 @@ function render(snap) {
     { key: 'sims_per_sec', color: '#38bdf8', points: spSeries },
   ], 'games', '等待 Self-Play 进度...');
 
-  const trnMetrics = (snap.train_metrics || []).filter(m => m.loss != null);
   $('trn-pts').textContent = `${trnMetrics.length} 点`;
   renderLineChart('svg-trn', [
     { key: 'loss', color: '#22c55e', points: trnMetrics },
@@ -747,7 +831,10 @@ function render(snap) {
 
   const man = snap.selfplay_manifest;
   if (man && man.counts) {
-    $('cum-counts').textContent = `累计 shard: train=${fmtInt(man.counts.train)} val=${fmtInt(man.counts.val)}`;
+    const winTxt = Array.isArray(man.active_rounds) && man.active_rounds.length
+      ? ` · window ${man.active_rounds.length} 轮`
+      : '';
+    $('cum-counts').textContent = `累计 shard: train=${fmtInt(man.counts.train)} val=${fmtInt(man.counts.val)}${winTxt}`;
   }
 
   const logs = snap.log_tail || [];
@@ -755,7 +842,8 @@ function render(snap) {
   logBox.textContent = logs.length ? logs.join('\n') : '等待日志输出...';
   if ($('chk-autoscroll').checked) logBox.scrollTop = logBox.scrollHeight;
 
-  $('sync-age').textContent = paused ? '已暂停刷新' : '每 3s 自动刷新';
+  const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  $('sync-age').textContent = paused ? `已暂停 (${nowStr})` : `已同步 ${nowStr} · 每 3s`;
 }
 
 async function poll() {

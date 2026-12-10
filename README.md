@@ -5,9 +5,9 @@
 </p>
 <p align="center"><em>“What do you mean, just calculate harder?”</em></p>
 
-NeuroChess is a chess engine built around a 155.7M-parameter Transformer and PUCT tree search. It encodes the 64 board squares as tokens, evaluates all legal moves in a single forward pass with policy, action-value, and win/draw/loss heads, and searches through a native C++/CUDA engine with INT8 TensorRT inference over UCI.
+NeuroChess V3 is a chess engine built around a 155.5M-parameter Transformer and PUCT tree search. It encodes the 64 board squares as tokens, evaluates all legal moves in a single forward pass with policy, action-value, and win/draw/loss heads, and searches through a native C++/CUDA engine with INT8 TensorRT inference over UCI.
 
-[Download the model](https://github.com/ddy314/NeuroChess/releases/tag/model-v1) · [Model and engine](docs/MODEL.md) · [Training](docs/TRAINING.md) · [Evaluation](docs/EVALUATION.md)
+[Download the model](https://github.com/ddy314/NeuroChess/releases/tag/model-v3) · [Model and engine](docs/MODEL.md) · [Training](docs/TRAINING.md) · [Evaluation](docs/EVALUATION.md)
 
 [**EvilChess**](https://github.com/dongxuelian2/EvilChess): 0 trainable parameters, unlimited faith in alpha–beta. Apparently, training is a skill issue.
 
@@ -15,7 +15,7 @@ NeuroChess is a chess engine built around a 155.7M-parameter Transformer and PUC
 
 | Component | Design |
 |---|---|
-| Backbone | 16-layer pre-norm Transformer (896 channels, 14 heads, 155.7M parameters) |
+| Backbone | 16-layer pre-norm Transformer (896 channels, 14 heads, 155.5M parameters) |
 | Input | Side-to-move square tokens (64 squares), position metadata, and legal move IDs |
 | Policy head | Scores every legal move simultaneously from source, destination, and promotion embeddings |
 | Action-value head | Cross-attends each legal move to the board to predict a 128-bin value distribution over `[-1, 1]` |
@@ -27,21 +27,21 @@ During search, the C++ engine folds per-move action-value predictions into the s
 
 ## Results
 
-In paired-opening matches against Stockfish 18 (1 thread, 64 MB transposition table, full strength), NeuroChess scales consistently with search budget:
+In 64-game color-paired matches against Stockfish 18 (1 thread, 64 MB hash, full strength):
 
-| NeuroChess simulations / move | Games | Equal-score Stockfish 18 budget | 90% paired bootstrap interval |
+| NeuroChess simulations / move | Stockfish 18 nodes / move | NeuroChess score | Estimated equivalence |
 |---:|---:|---:|---:|
-| 256 | 64 | 1,602 nodes / move | 1,210–1,996 nodes |
-| 2,048 | 64 | 4,685 nodes / move | 3,811–5,860 nodes |
-| 8,192 | 128 | 7,981 nodes / move | 5,782–10,361 nodes |
+| 2,048 | 1,000 / 2,000 / 4,000 / 8,000 | 90.6% / 87.5% / 70.3% / 44.5% | ~6,906 nodes / move |
+| 4,096 | 16,000 / 64,000 | 30.5% / 26.6% | < 16,000 nodes / move |
+| 8,192 | 64,000 | 24.2% | < 64,000 nodes / move |
 
-On an NVIDIA RTX 4060 Laptop GPU at 8,192 simulations per move, the native C++/TensorRT engine runs in **1.65 s median** (**2.19 s P95**) per move. See [Evaluation](docs/EVALUATION.md) for the per-level score breakdown and latency comparison.
+See [Evaluation](docs/EVALUATION.md) for the full match breakdown and calibrated reference scores.
 
 ## Quick start
 
 ### Evaluate a position
 
-Requires Python 3.11 or later.
+Requires Python 3.11 or later and the V3 checkpoint, `neurochess-v3.pt`. Place the checkpoint in `models/`.
 
 ```bash
 git clone https://github.com/ddy314/NeuroChess.git
@@ -50,9 +50,9 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
 mkdir -p models
-curl -L -o models/neurochess-13750.pt \
-  https://github.com/ddy314/NeuroChess/releases/download/model-v1/neurochess-13750.pt
-python -m neurochess.predict --model models/neurochess-13750.pt
+curl -L -o models/neurochess-v3.pt \
+  https://github.com/ddy314/NeuroChess/releases/download/model-v3/neurochess-v3.pt
+python -m neurochess.predict --model models/neurochess-v3.pt
 ```
 
 This evaluates the starting position with the network (no search) and prints the side-to-move win/draw/loss probabilities along with each top move's prior probability and expected action value `Q`. Pass `--fen '<FEN>'` for another position or `--device cpu` to run on CPU.
@@ -63,7 +63,7 @@ The native engine requires an NVIDIA GPU, CUDA Toolkit, TensorRT 10+, CMake 3.24
 
 ```bash
 pip install -e '.[export]'
-python -m neurochess.export --model models/neurochess-13750.pt --out models/
+python -m neurochess.export --model models/neurochess-v3.pt --out models/ --name neurochess-v3-int8
 cmake -S engine -B engine/build -DTENSORRT_ROOT=/path/to/TensorRT
 cmake --build engine/build -j
 ```
@@ -71,7 +71,7 @@ cmake --build engine/build -j
 Launch the UCI engine:
 
 ```bash
-./engine/build/neurochess --engine models/neurochess-13750-int8.plan \
+./engine/build/neurochess --engine models/neurochess-v3-int8.plan \
   --uci --history-free --batch 16 --q-prior-beta 2 --cache 32768 \
   --time -1 --simulations 8192
 ```
@@ -87,6 +87,6 @@ Register this command in any UCI-compatible chess GUI. See [Model and engine](do
 | [`docs/`](docs/) | Architecture, training, and evaluation documentation |
 | [`tests/`](tests/) | Model unit tests and UCI integration tests |
 
-Run `pytest -q` for the model tests. UCI integration tests run automatically once `engine/build/neurochess` and `models/neurochess-13750-int8.plan` exist (override paths with `NEUROCHESS_ENGINE` and `NEUROCHESS_PLAN`).
+Run `pytest -q` for the model tests. To include native UCI tests with V3, run `NEUROCHESS_PLAN=models/neurochess-v3-int8.plan pytest -q` after building the engine.
 
 Move generation uses [Disservin/chess-library](https://github.com/Disservin/chess-library) under the MIT license.

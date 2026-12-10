@@ -115,6 +115,79 @@ def encode_lc0_classic_112(
     return planes
 
 
+def _encode_child_suffix_91(history: BoardLike, child_us: chess.Color) -> np.ndarray:
+    """Encode the 7 parent history frames (planes 13..103) once from ``child_us``'s POV."""
+    if not history:
+        raise ValueError('history must contain at least one board')
+    suffix = np.zeros((91, 8, 8), dtype=np.float32)
+    flip = 0 if child_us == chess.WHITE else 56
+
+    parent_tail = list(history[-7:])
+    parent_rev = list(reversed(parent_tail))
+    oldest_item = parent_rev[-1]
+    oldest_board = oldest_item[0] if isinstance(oldest_item, tuple) else oldest_item
+
+    for offset in range(1, 8):
+        idx = offset - 1
+        if idx < len(parent_rev):
+            item = parent_rev[idx]
+            if isinstance(item, tuple):
+                hb, rep2 = item
+            else:
+                hb = item
+                rep2 = hb.is_repetition(2) if len(hb.move_stack) > 0 else False
+        else:
+            hb, rep2 = oldest_board, False
+        base = idx * 13
+        for sq, piece in hb.piece_map().items():
+            sq_stm = sq ^ flip
+            r, c = sq_stm >> 3, sq_stm & 7
+            pt_idx = piece.piece_type - 1
+            p_idx = base + pt_idx + (0 if piece.color == child_us else 6)
+            suffix[p_idx, r, c] = 1.0
+        if rep2:
+            suffix[base + 12, :, :] = 1.0
+    return suffix
+
+
+def _encode_child_from_suffix(
+    child: chess.Board,
+    rep2: bool,
+    suffix_91: np.ndarray,
+    rule50_scale: float = 1.0,
+    classic_turn_plane: bool = True,
+) -> np.ndarray:
+    """Assemble ``(112, 8, 8)`` planes for a 1-ply child reusing pre-encoded ``suffix_91``."""
+    planes = np.zeros((112, 8, 8), dtype=np.float32)
+    planes[13:104] = suffix_91
+
+    us = child.turn
+    them = not us
+    flip = 0 if us == chess.WHITE else 56
+    for sq, piece in child.piece_map().items():
+        sq_stm = sq ^ flip
+        r, c = sq_stm >> 3, sq_stm & 7
+        pt_idx = piece.piece_type - 1
+        p_idx = pt_idx + (0 if piece.color == us else 6)
+        planes[p_idx, r, c] = 1.0
+    if rep2:
+        planes[12, :, :] = 1.0
+
+    if child.has_queenside_castling_rights(us):
+        planes[104, :, :] = 1.0
+    if child.has_kingside_castling_rights(us):
+        planes[105, :, :] = 1.0
+    if child.has_queenside_castling_rights(them):
+        planes[106, :, :] = 1.0
+    if child.has_kingside_castling_rights(them):
+        planes[107, :, :] = 1.0
+    if classic_turn_plane and us == chess.BLACK:
+        planes[108, :, :] = 1.0
+    planes[109, :, :] = float(min(child.halfmove_clock, 99)) / float(rule50_scale)
+    planes[111, :, :] = 1.0
+    return planes
+
+
 def extract_legal_policy(
     board: chess.Board,
     policy_vec: np.ndarray,
@@ -178,6 +251,7 @@ class Lc0TensorRTTeacher:
             self._out_bufs[o['name']] = torch.empty(shape, dtype=torch.float32, device='cuda')
         in_tail = tuple(int(d) for d in self.input_dims[1:])
         self._in_buf = torch.empty((self.max_batch, *in_tail), dtype=torch.float32, device='cuda')
+        self._host_in_buf = torch.empty((self.max_batch, *in_tail), dtype=torch.float32, pin_memory=True)
 
     def close(self):
         """Release TensorRT execution resources and CUDA buffers."""
@@ -185,6 +259,7 @@ class Lc0TensorRTTeacher:
         self._engine = None
         self._runtime = None
         self._in_buf = None
+        self._host_in_buf = None
         self._out_bufs = {}
         if self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
@@ -203,10 +278,11 @@ class Lc0TensorRTTeacher:
         pol_parts, wdl_parts, mlh_parts = [], [], []
         stream = torch.cuda.current_stream().cuda_stream
         for start in range(0, n, self.max_batch):
-            chunk = np.ascontiguousarray(planes[start:start + self.max_batch], dtype=np.float32)
-            bs = len(chunk)
+            bs = min(self.max_batch, n - start)
+            host_view = self._host_in_buf[:bs]
+            host_view.numpy()[:] = planes[start:start + bs]
             in_view = self._in_buf[:bs]
-            in_view.copy_(torch.from_numpy(chunk), non_blocking=True)
+            in_view.copy_(host_view, non_blocking=True)
             self._context.set_input_shape(self.input_name, tuple(in_view.shape))
             self._context.set_tensor_address(self.input_name, in_view.data_ptr())
             for name, buf in self._out_bufs.items():
@@ -294,6 +370,7 @@ class Lc0TensorRTTeacher:
             # Precompute repetition counts from available history frames for accurate 1-ply terminal checks.
             hist_boards = [(item[0] if isinstance(item, tuple) else item) for item in hist[-8:]]
             key_counts = Counter(_repetition_key(hb) for hb in hist_boards)
+            child_suffix = _encode_child_suffix_91(hist, not board.turn) if cand_slots else None
 
             for slot in cand_slots:
                 mv = legal[slot]
@@ -315,10 +392,11 @@ class Lc0TensorRTTeacher:
                     qmask[slot] = True
                     continue
 
-                child_hist = list(hist[-7:]) + [(child, occ >= 2)]
                 child_planes.append(
-                    encode_lc0_classic_112(
-                        child_hist,
+                    _encode_child_from_suffix(
+                        child,
+                        occ >= 2,
+                        child_suffix,
                         rule50_scale=rule50_scale,
                         classic_turn_plane=classic_turn_plane,
                     )
