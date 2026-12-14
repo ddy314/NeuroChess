@@ -35,7 +35,6 @@ import signal
 import subprocess
 import sys
 import tarfile
-import threading
 import time
 import urllib.request
 from collections import Counter
@@ -51,13 +50,43 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from neurochess.dataset import DTYPE, FLAG_FULL_ACTION, FLAG_POLICY_SET, ShardWriter, empty_record
+from neurochess.records import DTYPE, FLAG_FULL_ACTION, FLAG_POLICY_SET, ShardWriter, empty_record
 from neurochess.encoding import position_key, split_for_key
 from neurochess.lc0_decode import V6_RECORD_SIZE, decode_v6_record
 from neurochess.targets import assign_targets, score_targets
 
 LICHESS_EVAL_URL = 'https://database.lichess.org/lichess_db_eval.jsonl.zst'
 LICHESS_PUZZLE_URL = 'https://database.lichess.org/lichess_db_puzzle.csv.zst'
+LICHESS_GAMES_MONTH_URL = 'https://database.lichess.org/standard/lichess_db_standard_rated_{month}.pgn.zst'
+GAMES_CURSOR_NAME = '_games_cursor.json'
+GAMES_CURSOR_MIN_STEP = 50_000  # persist the cursor at most once per this many games
+
+
+def lichess_games_month_url(month: str) -> str:
+    """URL of a monthly standard-rated PGN dump, e.g. ``2026-08``."""
+    if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', month):
+        raise ValueError(f'--lichess-games-month must look like YYYY-MM, got {month!r}')
+    return LICHESS_GAMES_MONTH_URL.format(month=month)
+
+
+def read_games_cursor(src_dir: Path, source: str) -> int:
+    """Games already consumed (and safely committed to shards) from *source*; 0 if unknown."""
+    path = src_dir / GAMES_CURSOR_NAME
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return 0
+    if data.get('source') != source:
+        return 0
+    return max(0, int(data.get('games_committed', 0)))
+
+
+def write_games_cursor(src_dir: Path, source: str, games_committed: int) -> None:
+    path = src_dir / GAMES_CURSOR_NAME
+    tmp = path.with_name(path.name + '.tmp')
+    src_dir.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps(dict(source=source, games_committed=int(games_committed))), encoding='utf-8')
+    tmp.replace(path)
 LICHESS_GAMES_LIST_URL = 'https://database.lichess.org/standard/list.txt'
 LC0_INDEX_URLS = (
     'https://storage.lczero.org/files/training_data/test80/',
@@ -136,6 +165,8 @@ class GlobalKeyRegistry:
                     continue
                 counts = {'train': 0, 'val': 0, 'test': 0}
                 for shard in sorted(src_dir.glob('*.npy')):
+                    if shard.name.endswith('.tmp.npy'):
+                        continue
                     split = shard.name.split('-')[0]
                     if split not in counts:
                         continue
@@ -188,149 +219,47 @@ def _download_file(url: str, dest: Path) -> None:
         if res.returncode == 0 and part.exists():
             part.replace(dest)
             return
+        if aria2_ctrl.exists():
+            raise RuntimeError(f'aria2c exited with {res.returncode}; resume with {aria2_ctrl}')
         print(f'  [download] aria2c exited with {res.returncode}; falling back to curl for {url}', flush=True)
-    subprocess.run(['curl', '-fL', '-C', '-', '--retry', '3', '-o', str(part), url], check=True)
-    part.replace(dest)
-
-
-def _probe_range_support(url: str) -> int | None:
-    """Return content-length if server supports HTTP byte ranges, else None."""
-    try:
-        res = subprocess.run(
-            ['curl', '-fsSIL', '--max-time', '10', url],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            check=True,
-        )
-    except Exception:
-        return None
-    blocks = [b.strip() for b in res.stdout.strip().split('\r\n\r\n') if b.strip()]
-    if not blocks:
-        blocks = [res.stdout]
-    last = blocks[-1].lower()
-    if 'accept-ranges: bytes' not in last:
-        return None
-    m = re.search(r'content-length:\s*(\d+)', last)
-    return int(m.group(1)) if m else None
+    # Curl resumes sequential bytes; an aria2 partial file can contain sparse gaps.
+    curl_part = dest.with_name(dest.name + '.curl.part')
+    subprocess.run(['curl', '-fL', '-C', '-', '--retry', '3', '-o', str(curl_part), url], check=True)
+    curl_part.replace(dest)
 
 
 def _open_zst_stream(url_or_path: str, keep_path: Path | None = None):
-    """Stream lines or bytes from a local .zst or remote .zst URL via multi-range curl | zstd."""
-    p = Path(url_or_path)
-    if p.exists():
-        cmd = ['zstd', '-dc', str(p)]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=1 << 20)
-        return proc, proc.stdout
-    if keep_path is not None:
+    """Decode a local file or consume a bounded disk buffer populated over HTTP."""
+    path = Path(url_or_path)
+    if not path.exists() and keep_path is not None:
         _download_file(url_or_path, keep_path)
-        cmd = ['zstd', '-dc', str(keep_path)]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=1 << 20)
+        path = keep_path
+    if path.exists():
+        proc = subprocess.Popen(['zstd', '-dc', str(path)], stdout=subprocess.PIPE, bufsize=1 << 20)
         return proc, proc.stdout
 
-    total_size = _probe_range_support(url_or_path)
-    chunk_bytes = 2 * 1024 * 1024  # 2 MiB chunks across 5 connections
-    if total_size is not None and total_size > chunk_bytes:
-        proc = subprocess.Popen(
-            ['zstd', '-dc'],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=1 << 20,
-            preexec_fn=os.setsid,
-        )
-        stop_event = threading.Event()
-        proc._stop_event = stop_event  # type: ignore[attr-defined]
-
-        def _fetch_chunk(start: int, end: int) -> bytes:
-            last_err: Exception | None = None
-            for attempt in range(8):
-                if stop_event.is_set():
-                    return b''
-                try:
-                    res = subprocess.run(
-                        [
-                            'curl', '-fsSL',
-                            '--retry', '5',
-                            '--retry-delay', '2',
-                            '--retry-all-errors',
-                            '--connect-timeout', '15',
-                            '--max-time', '90',
-                            '-r', f'{start}-{end}',
-                            url_or_path,
-                        ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        check=True,
-                    )
-                    return res.stdout
-                except subprocess.CalledProcessError as exc:
-                    last_err = exc
-                    if stop_event.is_set():
-                        return b''
-                    time.sleep(min(15.0, 1.5 * (attempt + 1)))
-            assert last_err is not None
-            raise last_err
-
-        def _feed():
-            try:
-                assert proc.stdin is not None
-                with cf.ThreadPoolExecutor(max_workers=5) as pool:
-                    inflight: list[cf.Future[bytes]] = []
-                    offset = 0
-                    max_inflight = 10
-                    while offset < total_size and len(inflight) < max_inflight and not stop_event.is_set():
-                        end = min(total_size - 1, offset + chunk_bytes - 1)
-                        inflight.append(pool.submit(_fetch_chunk, offset, end))
-                        offset = end + 1
-                    while inflight and not stop_event.is_set():
-                        fut = inflight.pop(0)
-                        data = fut.result()
-                        if stop_event.is_set():
-                            break
-                        proc.stdin.write(data)
-                        if offset < total_size and not stop_event.is_set():
-                            end = min(total_size - 1, offset + chunk_bytes - 1)
-                            inflight.append(pool.submit(_fetch_chunk, offset, end))
-                            offset = end + 1
-                    for fut in inflight:
-                        fut.cancel()
-            except (BrokenPipeError, OSError):
-                pass
-            except Exception as exc:
-                if not stop_event.is_set():
-                    print(f'  [stream] Range stream error: {exc}', flush=True)
-            finally:
-                try:
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                except Exception:
-                    pass
-
-        threading.Thread(target=_feed, daemon=True).start()
-        return proc, proc.stdout
-
-    safe_url = url_or_path.replace("'", "'\"'\"'")
-    proc = subprocess.Popen(
-        ['bash', '-c', f"curl -fsSL --retry 3 '{safe_url}' | zstd -dc"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        bufsize=1 << 20,
-        preexec_fn=os.setsid,
-    )
-    return proc, proc.stdout
+    from scripts.raw_stream import DiskBufferedZstd
+    buffered = DiskBufferedZstd(url_or_path, os.environ.get('NEUROCHESS_RAW_CACHE'),
+                                int(os.environ.get('NEUROCHESS_DOWNLOAD_AHEAD_MIB', '512')))
+    buffered.proc._buffered_source = buffered
+    return buffered.proc, buffered.proc.stdout
 
 
 def _stop_stream(proc: subprocess.Popen | None):
     if proc is None:
         return
-    stop_event = getattr(proc, '_stop_event', None)
-    if stop_event is not None:
-        stop_event.set()
+    buffered = getattr(proc, '_buffered_source', None)
+    if buffered is not None:
+        buffered.stop()
+        return
     try:
         if proc.poll() is None:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                # A local zstd reader shares the collector's process group.
+                if os.getpgid(proc.pid) == proc.pid:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
             except OSError:
                 proc.terminate()
             proc.wait(timeout=3)
@@ -1004,6 +933,12 @@ def collect_lichess_games(
             raise RuntimeError('Empty Lichess standard game list')
         pgn_source = urls[0]
 
+    # Resume: a committed cursor for this exact source replaces the hand-picked skip count.
+    cursor_games = read_games_cursor(src_dir, pgn_source)
+    if cursor_games > skip_games:
+        print(f'  [lichess_games] Resuming from committed cursor: game {cursor_games:,}', flush=True)
+        skip_games = cursor_games
+
     keep_path = (keep_raw_dir / Path(pgn_source).name) if (keep_raw_dir and not Path(pgn_source).exists()) else None
     proc, stream = _open_zst_stream(pgn_source, keep_path)
     text_stream = io.TextIOWrapper(stream, encoding='utf-8', errors='replace')
@@ -1019,14 +954,30 @@ def collect_lichess_games(
             initializer=_init_sf_worker,
             initargs=(engine_str, sf_nodes, sf_multipv),
         )
-        inflight: list[cf.Future] = []
+        inflight: list[tuple[cf.Future, int]] = []  # (future, index of first game in the batch)
         max_inflight = max(2, sf_workers * 2)
         pending_games: list[tuple[str, int]] = []
+        pending_first_idx = skip_games
         game_batch_size = 32
+        # Oldest batch whose rows still sit in an unflushed writer buffer, per split.
+        buffered_since: dict[str, int | None] = {'train': None, 'val': None, 'test': None}
+        last_cursor = skip_games
+
+        def _commit_cursor(next_idx: int) -> None:
+            nonlocal last_cursor
+            live = [v for v in buffered_since.values() if v is not None]
+            safe = min(live) if live else next_idx
+            if safe >= last_cursor + GAMES_CURSOR_MIN_STEP:
+                write_games_cursor(src_dir, pgn_source, safe)
+                last_cursor = safe
+
+        draining_idx: int | None = None
 
         def _drain_one():
-            nonlocal added
-            rows, st = inflight.pop(0).result()
+            nonlocal added, draining_idx
+            fut, first_idx = inflight.pop(0)
+            draining_idx = first_idx
+            rows, st = fut.result()
             for k, v in st.items():
                 stats[k] += v
             for key_bytes, row in rows:
@@ -1036,7 +987,11 @@ def collect_lichess_games(
                     stats['deduped'] += 1
                     continue
                 split = split_for_key(key_bytes)
+                if not writer.buffers[split]:
+                    buffered_since[split] = first_idx
                 writer.add(split, row)
+                if not writer.buffers[split]:  # shard flushed
+                    buffered_since[split] = None
                 stats[split] += 1
                 added += 1
                 if added % 25_000 == 0:
@@ -1045,25 +1000,46 @@ def collect_lichess_games(
                         f'(games={stats["games"]:,}, deduped={stats["deduped"]:,})',
                         flush=True,
                     )
+            draining_idx = None
+            if inflight:
+                nxt = inflight[0][1]
+            elif pending_games:
+                nxt = pending_first_idx
+            else:
+                nxt = int(stats['games'])
+            _commit_cursor(nxt)
 
         for pgn_text in _iter_filtered_pgn_blocks(text_stream, min_elo, stats, skip_games=skip_games):
             if already + added >= quota:
                 break
+            if not pending_games:
+                pending_first_idx = int(stats['games']) - 1  # games to skip to restart at this one
             pending_games.append((pgn_text, rng.randrange(1 << 30)))
             if len(pending_games) >= game_batch_size:
-                inflight.append(pool.submit(_sf_label_pgn_batch, pending_games))
+                inflight.append((pool.submit(_sf_label_pgn_batch, pending_games), pending_first_idx))
                 pending_games = []
                 if len(inflight) >= max_inflight:
                     _drain_one()
         if pending_games and already + added < quota:
-            inflight.append(pool.submit(_sf_label_pgn_batch, pending_games))
+            inflight.append((pool.submit(_sf_label_pgn_batch, pending_games), pending_first_idx))
         while inflight and already + added < quota:
             _drain_one()
-        for fut in inflight:
+        for fut, _ in inflight:
             fut.cancel()
     finally:
         _stop_stream(proc)
         writer.close(provenance=dict(source='lichess_games', url=pgn_source, min_elo=min_elo, stockfish=bool(engine_str), sf_nodes=sf_nodes))
+        # close() flushed every buffer, so all drained batches are durable. Resume at the
+        # oldest batch that was not (fully) drained; positions already saved dedup harmlessly.
+        if draining_idx is not None:
+            nxt = draining_idx
+        elif inflight:
+            nxt = inflight[0][1]
+        elif pending_games:
+            nxt = pending_first_idx
+        else:
+            nxt = int(stats['games'])
+        write_games_cursor(src_dir, pgn_source, nxt)
         _close_sf_pool(pool)
     stats['added'] = added
     return dict(stats)
@@ -1303,7 +1279,10 @@ def main():
                    help='Skip first N lines of Lichess Eval DB (useful to bypass previously used rows)')
     p.add_argument('--lc0-dir', type=Path, help='Optional local dir of Lc0 .tar archives')
     p.add_argument('--lc0-min-visits', type=int, default=100)
-    p.add_argument('--pgn-file', help='Optional local .pgn.zst file')
+    p.add_argument('--pgn-file', help='Optional local .pgn.zst file or URL')
+    p.add_argument('--lichess-games-month', metavar='YYYY-MM',
+                   help='Stream this monthly standard-rated dump (prefix only; stops at quota). '
+                        'Ignored when --pgn-file is given. Resumes from a committed cursor.')
     p.add_argument('--lichess-games-skip', type=int, default=0,
                    help='Skip first N PGN games in Lichess games stream without running Stockfish')
     p.add_argument('--puzzle-file', help='Optional local lichess_db_puzzle.csv.zst')
@@ -1319,8 +1298,12 @@ def main():
     p.add_argument('--workers', type=int, default=max(2, min(12, (os.cpu_count() or 8) // 2)))
     p.add_argument('--exclude-keys', nargs='*', type=Path, default=[],
                    help='Optional .npy or raw 16-byte .bin files of canonical keys to exclude')
+    p.add_argument('--index-cache', type=Path, default=None,
+                   help='Persistent sorted dedup index (compact, ~16 B/key). Later runs only read shards '
+                        'added since the last run instead of rebuilding from every shard.')
     p.add_argument('--keep-raw', action='store_true',
                    help='Keep downloaded raw .zst/.tar archives under <out>/_downloads for caching')
+    p.add_argument('--require-quota', action='store_true', help='Fail unless each selected source reaches its quota')
     p.add_argument('--seed', type=int, default=42)
     args = p.parse_args()
 
@@ -1343,7 +1326,11 @@ def main():
     sources = [s.strip() for s in args.sources.split(',') if s.strip()]
     print(f'Initializing global key deduplicator under {out_dir}...', flush=True)
     t0 = time.perf_counter()
-    registry = GlobalKeyRegistry(out_dir, args.exclude_keys)
+    if args.index_cache is not None:
+        from scripts.convert_kovax import CompactKeyRegistry  # lazy: convert_kovax imports this module
+        registry = CompactKeyRegistry(out_dir, args.exclude_keys, index_cache=args.index_cache)
+    else:
+        registry = GlobalKeyRegistry(out_dir, args.exclude_keys)
     print(
         f'Registry ready in {time.perf_counter() - t0:.1f}s: '
         f'seeded_exclusions={registry.seeded_exclusions:,}, resumed_keys={registry.resumed_keys:,}',
@@ -1374,7 +1361,9 @@ def main():
             rep = collect_lc0(out_dir, registry, q, args.lc0_dir, args.lc0_min_visits, args.workers, keep_dir)
         elif src == 'lichess_games':
             rep = collect_lichess_games(
-                out_dir, registry, q, args.pgn_file, sf_path,
+                out_dir, registry, q,
+                args.pgn_file or (lichess_games_month_url(args.lichess_games_month) if args.lichess_games_month else None),
+                sf_path,
                 args.sf_workers, args.sf_nodes, args.sf_multipv, 2200, keep_dir, args.seed,
                 skip_games=args.lichess_games_skip,
             )
@@ -1390,6 +1379,9 @@ def main():
         rep['elapsed_seconds'] = round(time.perf_counter() - st, 2)
         reports[src] = rep
         print(f'  Done {src}: {json.dumps(rep)}', flush=True)
+        checked = sum(rep.get(split, 0) for split in ('train', 'val', 'test'))
+        if args.require_quota and checked < q:
+            raise RuntimeError(f'{src} supplied {checked:,}/{q:,} rows, refusing to publish a partial job')
 
     active_weights = {s: DEFAULT_WEIGHTS[s] for s in reports if reports[s].get('train', 0) > 0}
     w_sum = sum(active_weights.values()) or 1.0

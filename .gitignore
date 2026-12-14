@@ -13,6 +13,14 @@ models/
 *.plan
 *.onnx
 
+# Data archives
+*.tar.gz
+
 # Editors
 .vscode/
 .idea/
+
+# Native labeler sources & builds
+native/sf_labeler/third_party/
+native/sf_labeler/build/
+native/reckless/

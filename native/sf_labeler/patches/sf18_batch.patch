@@ -1,0 +1,504 @@
+diff --git a/src/search.cpp b/src/search.cpp
+index 40ba2ef..deabd7c 100644
+--- a/src/search.cpp
++++ b/src/search.cpp
+@@ -198,8 +198,15 @@ void Search::Worker::start_searching() {
+     if (rootMoves.empty())
+     {
+         rootMoves.emplace_back(Move::none());
+-        main_manager()->updates.onUpdateNoMoves(
+-          {0, {rootPos.checkers() ? -VALUE_MATE : VALUE_DRAW, rootPos}});
++        if (main_manager()->fastPv != nullptr)
++        {
++            main_manager()->fastPv->count = 0;
++            main_manager()->fastPv->nodes = nodes.load(std::memory_order_relaxed);
++            return;
++        }
++        if (main_manager()->updates.onUpdateNoMoves)
++            main_manager()->updates.onUpdateNoMoves(
++              {0, {rootPos.checkers() ? -VALUE_MATE : VALUE_DRAW, rootPos}});
+     }
+     else
+     {
+@@ -240,6 +247,14 @@ void Search::Worker::start_searching() {
+     main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
+ 
+     // Send again PV info if we have a new best thread
++    if (main_manager()->fastPv != nullptr)
++    {
++        if (bestThread != this || main_manager()->fastPv->count == 0)
++            main_manager()->pv(*bestThread, threads, tt, bestThread->completedDepth);
++        main_manager()->fastPv->nodes = threads.nodes_searched();
++        return;
++    }
++
+     if (bestThread != this)
+         main_manager()->pv(*bestThread, threads, tt, bestThread->completedDepth);
+ 
+@@ -529,6 +544,30 @@ void Search::Worker::iterative_deepening() {
+ 
+         mainThread->iterValue[iterIdx] = bestValue;
+         iterIdx                        = (iterIdx + 1) & 3;
++
++        if (mainThread->earlyStopMinNodes > 0 && multiPV == 1 && !threads.stop
++            && completedDepth >= 10 && nodes >= mainThread->earlyStopMinNodes)
++        {
++            if (mainThread->earlyStopDecisiveCp > 0
++                && !is_decisive(bestValue)
++                && std::abs(UCIEngine::to_cp(bestValue, rootPos)) >= mainThread->earlyStopDecisiveCp)
++                threads.stop = true;
++            else if (mainThread->earlyStopDecisiveCp > 0 && is_decisive(bestValue))
++                threads.stop = true;
++            else if (mainThread->earlyStopStableDepths > 0
++                     && rootDepth - lastBestMoveDepth >= mainThread->earlyStopStableDepths)
++            {
++                Value mn = bestValue, mx = bestValue;
++                for (int k = 0; k < 4; ++k)
++                {
++                    mn = std::min(mn, mainThread->iterValue[k]);
++                    mx = std::max(mx, mainThread->iterValue[k]);
++                }
++                if (!is_decisive(mn) && !is_decisive(mx)
++                    && UCIEngine::to_cp(mx - mn, rootPos) <= 15)
++                    threads.stop = true;
++            }
++        }
+     }
+ 
+     if (!mainThread)
+@@ -1910,7 +1949,7 @@ void update_quiet_histories(
+ // When playing with strength handicap, choose the best move among a set of
+ // RootMoves using a statistical rule dependent on 'level'. Idea by Heinz van Saanen.
+ Move Skill::pick_best(const RootMoves& rootMoves, size_t multiPV) {
+-    static PRNG rng(now());  // PRNG sequence should be non-deterministic
++    thread_local PRNG rng(now());  // PRNG sequence should be non-deterministic
+ 
+     // RootMoves are already sorted by score in descending order
+     Value  topScore = rootMoves[0].score;
+@@ -1947,7 +1986,15 @@ void SearchManager::check_time(Search::Worker& worker) {
+     // When using nodes, ensure checking rate is not lower than 0.1% of nodes
+     callsCnt = worker.limits.nodes ? std::min(512, int(worker.limits.nodes / 1024)) : 512;
+ 
+-    static TimePoint lastInfoTime = now();
++    if (fastPv != nullptr && worker.limits.nodes && !worker.limits.use_time_management()
++        && !worker.limits.movetime)
++    {
++        if (worker.completedDepth >= 1 && worker.threads.nodes_searched() >= worker.limits.nodes)
++            worker.threads.stop = worker.threads.abortedSearch = true;
++        return;
++    }
++
++    thread_local TimePoint lastInfoTime = now();
+ 
+     TimePoint elapsed = tm.elapsed([&worker]() { return worker.threads.nodes_searched(); });
+     TimePoint tick    = worker.limits.startTime + elapsed;
+@@ -2120,7 +2167,42 @@ void SearchManager::pv(Search::Worker&           worker,
+     auto&      pos       = worker.rootPos;
+     size_t     pvIdx     = worker.pvIdx;
+     size_t     multiPV   = std::min(size_t(worker.options["MultiPV"]), rootMoves.size());
+-    uint64_t   tbHits    = threads.tb_hits() + (worker.tbConfig.rootInTB ? rootMoves.size() : 0);
++
++    if (fastPv != nullptr)
++    {
++        const size_t n      = std::min(multiPV, FastPvCapture::MAX_SLOTS);
++        size_t       filled = 0;
++        fastPv->nodes       = nodes;
++        for (size_t i = 0; i < n; ++i)
++        {
++            bool updated = rootMoves[i].score != -VALUE_INFINITE;
++            if (depth == 1 && !updated && i > 0)
++                continue;
++            Depth d = updated ? depth : std::max(1, depth - 1);
++            Value v = updated ? rootMoves[i].uciScore : rootMoves[i].previousScore;
++            if (v == -VALUE_INFINITE)
++                v = VALUE_ZERO;
++
++            bool tb = worker.tbConfig.rootInTB && std::abs(v) <= VALUE_TB;
++            v       = tb ? rootMoves[i].tbScore : v;
++
++            bool isExact = i != pvIdx || tb || !updated;
++
++            if (is_decisive(v) && std::abs(v) < VALUE_MATE_IN_MAX_PLY
++                && ((!rootMoves[i].scoreLowerbound && !rootMoves[i].scoreUpperbound) || isExact))
++                syzygy_extend_pv(worker.options, worker.limits, pos, rootMoves[i], v);
++
++            fastPv->slots[filled++] =
++              FastPvSlot{rootMoves[i].pv[0], Score(v, pos), d, rootMoves[i].selDepth, true};
++        }
++        fastPv->count = filled;
++        return;
++    }
++
++    if (!updates.onUpdateFull)
++        return;
++
++    uint64_t tbHits = threads.tb_hits() + (worker.tbConfig.rootInTB ? rootMoves.size() : 0);
+ 
+     for (size_t i = 0; i < multiPV; ++i)
+     {
+diff --git a/src/search.h b/src/search.h
+index 202f7c8..2e50df7 100644
+--- a/src/search.h
++++ b/src/search.h
+@@ -214,6 +214,29 @@ struct Skill {
+     Move   best = Move::none();
+ };
+ 
++// Fast in-process PV capture bypassing UCI string formatting and callbacks.
++struct FastPvSlot {
++    Move  move     = Move::none();
++    Score score{};
++    int   depth    = 0;
++    int   selDepth = 0;
++    bool  valid    = false;
++};
++
++struct FastPvCapture {
++    static constexpr size_t MAX_SLOTS = 8;
++    std::array<FastPvSlot, MAX_SLOTS> slots{};
++    size_t                            count = 0;
++    uint64_t                          nodes = 0;
++
++    void reset() {
++        count = 0;
++        nodes = 0;
++        for (auto& s : slots)
++            s.valid = false;
++    }
++};
++
+ // SearchManager manages the search from the main thread. It is responsible for
+ // keeping track of the time, and storing data strictly related to the main thread.
+ class SearchManager: public ISearchManager {
+@@ -242,17 +265,22 @@ class SearchManager: public ISearchManager {
+             Depth                     depth);
+ 
+     Stockfish::TimeManagement tm;
+-    double                    originalTimeAdjust;
+-    int                       callsCnt;
+-    std::atomic_bool          ponder;
+-
+-    std::array<Value, 4> iterValue;
+-    double               previousTimeReduction;
+-    Value                bestPreviousScore;
+-    Value                bestPreviousAverageScore;
+-    bool                 stopOnPonderhit;
+-
+-    size_t id;
++    double                    originalTimeAdjust = -1.0;
++    int                       callsCnt           = 0;
++    std::atomic_bool          ponder{false};
++
++    std::array<Value, 4> iterValue{};
++    double               previousTimeReduction    = 0.85;
++    Value                bestPreviousScore        = VALUE_INFINITE;
++    Value                bestPreviousAverageScore = VALUE_INFINITE;
++    bool                 stopOnPonderhit          = false;
++
++    FastPvCapture* fastPv                = nullptr;
++    uint64_t       earlyStopMinNodes     = 0;
++    int            earlyStopStableDepths = 0;
++    int            earlyStopDecisiveCp   = 0;
++
++    size_t id = 0;
+ 
+     const UpdateContext& updates;
+ };
+diff --git a/src/thread.cpp b/src/thread.cpp
+index 441af56..e394393 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -69,9 +69,31 @@ Thread::Thread(Search::SharedState&                    sharedState,
+ }
+ 
+ 
++Thread::Thread(SyncTag,
++               Search::SharedState&                    sharedState,
++               std::unique_ptr<Search::ISearchManager> sm,
++               size_t                                  n,
++               size_t                                  numaN,
++               size_t                                  totalNumaCount,
++               OptionalThreadToNumaNodeBinder          binder) :
++    idx(n),
++    idxInNuma(numaN),
++    totalNuma(totalNumaCount),
++    nthreads(sharedState.options["Threads"]),
++    searching(false),
++    hasOsThread(false),
++    numaAccessToken(binder()) {
++
++    worker = make_unique_large_page<Search::Worker>(
++      sharedState, std::move(sm), n, idxInNuma, totalNuma, numaAccessToken);
++}
++
++
+ // Destructor wakes up the thread in idle_loop() and waits
+ // for its termination. Thread should be already waiting.
+ Thread::~Thread() {
++    if (!hasOsThread)
++        return;
+ 
+     assert(!searching);
+ 
+@@ -83,17 +105,29 @@ Thread::~Thread() {
+ // Wakes up the thread that will start the search
+ void Thread::start_searching() {
+     assert(worker != nullptr);
++    if (!hasOsThread)
++    {
++        worker->start_searching();
++        return;
++    }
+     run_custom_job([this]() { worker->start_searching(); });
+ }
+ 
+ // Clears the histories for the thread worker (usually before a new game)
+ void Thread::clear_worker() {
+     assert(worker != nullptr);
++    if (!hasOsThread)
++    {
++        worker->clear();
++        return;
++    }
+     run_custom_job([this]() { worker->clear(); });
+ }
+ 
+ // Blocks on the condition variable until the thread has finished searching
+ void Thread::wait_for_search_finished() {
++    if (!hasOsThread)
++        return;
+ 
+     std::unique_lock<std::mutex> lk(mutex);
+     cv.wait(lk, [&] { return !searching; });
+@@ -344,6 +378,70 @@ void ThreadPool::start_thinking(const OptionsMap&  options,
+     main_thread()->start_searching();
+ }
+ 
++void ThreadPool::set_sync_single(Search::SharedState                         sharedState,
++                                 const Search::SearchManager::UpdateContext& updateContext) {
++    if (!threads.empty())
++    {
++        main_thread()->wait_for_search_finished();
++        threads.clear();
++        boundThreadToNumaNode.clear();
++    }
++
++    sharedState.sharedHistories.clear();
++    sharedState.sharedHistories.try_emplace(0, 1);
++
++    auto manager = std::make_unique<Search::SearchManager>(updateContext);
++    auto binder  = OptionalThreadToNumaNodeBinder(NumaIndex(0));
++
++    threads.emplace_back(std::make_unique<Thread>(Thread::SyncTag{}, sharedState, std::move(manager),
++                                                  0, 0, 1, binder));
++    clear();
++}
++
++void ThreadPool::run_sync_direct(const OptionsMap&  options,
++                                 const std::string& fen,
++                                 bool               isChess960,
++                                 Search::LimitsType limits,
++                                 bool               newPosition) {
++    assert(threads.size() == 1);
++    Search::Worker*        w  = main_thread()->worker.get();
++    Search::SearchManager* sm = main_manager();
++
++    sm->stopOnPonderhit = stop = abortedSearch = false;
++    sm->ponder                                 = limits.ponderMode;
++    increaseDepth                              = true;
++
++    if (newPosition)
++    {
++        sm->bestPreviousAverageScore = VALUE_INFINITE;
++        sm->previousTimeReduction    = 0.85;
++        sm->callsCnt                 = 0;
++        sm->bestPreviousScore        = VALUE_INFINITE;
++        sm->originalTimeAdjust       = -1.0;
++        sm->tm.clear();
++        w->rootPos.set(fen, isChess960, &w->rootState);
++    }
++
++    if (sm->fastPv != nullptr)
++        sm->fastPv->reset();
++
++    Search::RootMoves rootMoves;
++    const auto        legalmoves = MoveList<LEGAL>(w->rootPos);
++    for (const auto& m : legalmoves)
++        rootMoves.emplace_back(m);
++
++    Tablebases::Config tbConfig = Tablebases::rank_root_moves(options, w->rootPos, rootMoves);
++
++    w->limits = std::move(limits);
++    w->nodes = w->tbHits = w->bestMoveChanges = 0;
++    w->nmpMinPly                              = 0;
++    w->rootDepth = w->completedDepth = 0;
++    w->rootMoves                     = std::move(rootMoves);
++    w->tbConfig                      = tbConfig;
++
++    w->start_searching();
++}
++
+ Thread* ThreadPool::get_best_thread() const {
+ 
+     Thread* bestThread = threads.front().get();
+diff --git a/src/thread.h b/src/thread.h
+index f97e2b3..78b353e 100644
+--- a/src/thread.h
++++ b/src/thread.h
+@@ -73,12 +73,21 @@ class OptionalThreadToNumaNodeBinder {
+ // the search is finished, it goes back to idle_loop() waiting for a new signal.
+ class Thread {
+    public:
++    struct SyncTag {};
++
+     Thread(Search::SharedState&,
+            std::unique_ptr<Search::ISearchManager>,
+            size_t,
+            size_t,
+            size_t,
+            OptionalThreadToNumaNodeBinder);
++    Thread(SyncTag,
++           Search::SharedState&,
++           std::unique_ptr<Search::ISearchManager>,
++           size_t,
++           size_t,
++           size_t,
++           OptionalThreadToNumaNodeBinder);
+     virtual ~Thread();
+ 
+     void idle_loop();
+@@ -103,7 +112,7 @@ class Thread {
+     std::mutex                mutex;
+     std::condition_variable   cv;
+     size_t                    idx, idxInNuma, totalNuma, nthreads;
+-    bool                      exit = false, searching = true;  // Set before starting std::thread
++    bool                      exit = false, searching = true, hasOsThread = true;  // Set before starting std::thread
+     NativeThread              stdThread;
+     NumaReplicatedAccessToken numaAccessToken;
+ };
+@@ -133,6 +142,12 @@ class ThreadPool {
+     ThreadPool& operator=(ThreadPool&&)      = delete;
+ 
+     void   start_thinking(const OptionsMap&, Position&, StateListPtr&, Search::LimitsType);
++    void   set_sync_single(Search::SharedState, const Search::SearchManager::UpdateContext&);
++    void   run_sync_direct(const OptionsMap&,
++                           const std::string& fen,
++                           bool               isChess960,
++                           Search::LimitsType limits,
++                           bool               newPosition = true);
+     void   run_on_thread(size_t threadId, std::function<void()> f);
+     void   wait_on_thread(size_t threadId);
+     size_t num_threads() const;
+diff --git a/src/thread_win32_osx.h b/src/thread_win32_osx.h
+index 5a8d43a..1e6a415 100644
+--- a/src/thread_win32_osx.h
++++ b/src/thread_win32_osx.h
+@@ -40,6 +40,8 @@ class NativeThread {
+     static constexpr size_t TH_STACK_SIZE = 8 * 1024 * 1024;
+ 
+    public:
++    NativeThread() = default;
++
+     template<class Function, class... Args>
+     explicit NativeThread(Function&& fun, Args&&... args) {
+         auto func = new std::function<void()>(
+diff --git a/src/tt.cpp b/src/tt.cpp
+index ef60280..98df5b9 100644
+--- a/src/tt.cpp
++++ b/src/tt.cpp
+@@ -167,6 +167,29 @@ void TranspositionTable::resize(size_t mbSize, ThreadPool& threads) {
+ }
+ 
+ 
++void TranspositionTable::resize_kb(size_t kbSize) {
++    aligned_large_pages_free(table);
++
++    clusterCount = std::max<size_t>(2048, kbSize * 1024 / sizeof(Cluster));
++
++    table = static_cast<Cluster*>(aligned_large_pages_alloc(clusterCount * sizeof(Cluster)));
++
++    if (!table)
++    {
++        std::cerr << "Failed to allocate " << kbSize << "KB for transposition table." << std::endl;
++        exit(EXIT_FAILURE);
++    }
++
++    clear_fast();
++}
++
++
++void TranspositionTable::clear_fast() {
++    generation8 = 0;
++    std::memset(table, 0, clusterCount * sizeof(Cluster));
++}
++
++
+ // Initializes the entire transposition table to zero,
+ // in a multi-threaded way.
+ void TranspositionTable::clear(ThreadPool& threads) {
+diff --git a/src/tt.h b/src/tt.h
+index 38f6c8f..b2d4102 100644
+--- a/src/tt.h
++++ b/src/tt.h
+@@ -84,7 +84,9 @@ class TranspositionTable {
+     ~TranspositionTable() { aligned_large_pages_free(table); }
+ 
+     void resize(size_t mbSize, ThreadPool& threads);  // Set TT size
++    void resize_kb(size_t kbSize);                    // Set TT size in KiB (single-thread)
+     void clear(ThreadPool& threads);                  // Re-initialize memory, multithreaded
++    void clear_fast();                                // Single-threaded TT clear
+     int  hashfull(int maxAge = 0)
+       const;  // Approximate what fraction of entries (permille) have been written to during this root search
+ 
+diff --git a/src/ucioption.cpp b/src/ucioption.cpp
+index 8db7967..8dfb396 100644
+--- a/src/ucioption.cpp
++++ b/src/ucioption.cpp
+@@ -19,6 +19,7 @@
+ #include "ucioption.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cctype>
+ #include <cstdlib>
+@@ -58,6 +59,12 @@ void OptionsMap::setoption(std::istringstream& is) {
+         sync_cout << "No such option: " << name << sync_endl;
+ }
+ 
++void OptionsMap::set_direct(const std::string& name, const std::string& value) {
++    auto it = options_map.find(name);
++    if (it != options_map.end())
++        it->second = value;
++}
++
+ const Option& OptionsMap::operator[](const std::string& name) const {
+     auto it = options_map.find(name);
+     assert(it != options_map.end());
+@@ -68,12 +75,12 @@ const Option& OptionsMap::operator[](const std::string& name) const {
+ void OptionsMap::add(const std::string& name, const Option& option) {
+     if (!options_map.count(name))
+     {
+-        static size_t insert_order = 0;
++        static std::atomic<size_t> insert_order{0};
+ 
+         options_map[name] = option;
+ 
+         options_map[name].parent = this;
+-        options_map[name].idx    = insert_order++;
++        options_map[name].idx    = insert_order.fetch_add(1, std::memory_order_relaxed);
+     }
+     else
+     {
+diff --git a/src/ucioption.h b/src/ucioption.h
+index 4f6d754..3cb5360 100644
+--- a/src/ucioption.h
++++ b/src/ucioption.h
+@@ -82,6 +82,7 @@ class OptionsMap {
+     void add_info_listener(InfoListener&&);
+ 
+     void setoption(std::istringstream&);
++    void set_direct(const std::string& name, const std::string& value);
+ 
+     const Option& operator[](const std::string&) const;
+ 

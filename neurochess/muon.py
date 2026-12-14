@@ -74,7 +74,10 @@ class BatchedMuon(torch.optim.Optimizer):
         return loss
 
 
-def partition_parameters(model: nn.Module) -> dict[str, list[tuple[str, nn.Parameter]]]:
+def partition_parameters(
+    model: nn.Module,
+    extra_modules: list[nn.Module] | tuple[nn.Module, ...] = (),
+) -> dict[str, list[tuple[str, nn.Parameter]]]:
     """Split trainable parameters into Muon hidden matrices and AdamW auxiliary groups."""
     embeddings = set()
     for name, module in model.named_modules():
@@ -96,10 +99,23 @@ def partition_parameters(model: nn.Module) -> dict[str, list[tuple[str, nn.Param
         'adam_nodecay': [],
         'adam_surgery_decay': [],
         'adam_surgery_nodecay': [],
+        'adam_lora_decay': [],
+        'adam_lora_nodecay': [],
     }
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
+        is_lora_or_loop = (
+            '.lora_A' in name
+            or '.lora_B' in name
+            or name.startswith(('inject_gate', 'inject_proj', 'inject_norm', 'loop_emb'))
+        )
+        if is_lora_or_loop:
+            decay = (param.ndim >= 2) and ('norm' not in name) and ('gate' not in name) and ('loop_emb' not in name) and not name.endswith('.bias')
+            key = 'adam_lora_decay' if decay else 'adam_lora_nodecay'
+            groups[key].append((name, param))
+            continue
+
         is_surgery = ('smolgen' in name) or ('rel_bias' in name)
         # Keep zero-initialized smolgen.fc2 in AdamW for smooth wakeup from 0.
         use_muon = (
@@ -122,6 +138,15 @@ def partition_parameters(model: nn.Module) -> dict[str, list[tuple[str, nn.Param
             else:
                 key = 'adam_decay' if decay else 'adam_nodecay'
             groups[key].append((name, param))
+
+    for mod_idx, mod in enumerate(extra_modules or ()):
+        for name, param in mod.named_parameters():
+            if not param.requires_grad:
+                continue
+            full_name = f'extra.{mod_idx}.{name}'
+            decay = param.ndim >= 2 and not name.endswith('.bias') and 'norm' not in name
+            key = 'adam_lora_decay' if decay else 'adam_lora_nodecay'
+            groups[key].append((full_name, param))
     return groups
 
 
@@ -131,13 +156,16 @@ def make_local_optimizers(
     trunk_muon_lr: float = 1.5e-4,
     qhead_muon_lr: float = 3e-4,
     surgery_lr: float = 3e-4,
+    lora_lr: float | None = None,
     adam_lr: float = 5e-5,
     muon_wd: float = 0.02,
     adam_wd: float = 0.01,
     fused_adam: bool = True,
     ns_dtype: torch.dtype | None = None,
+    extra_modules: list[nn.Module] | tuple[nn.Module, ...] = (),
 ):
-    parts = partition_parameters(model)
+    parts = partition_parameters(model, extra_modules=extra_modules)
+    eff_lora_lr = surgery_lr if lora_lr is None else lora_lr
     muon_groups = []
     for key, lr in (
         ('muon_trunk', trunk_muon_lr),
@@ -153,6 +181,8 @@ def make_local_optimizers(
         ('adam_nodecay', adam_lr, 0.0),
         ('adam_surgery_decay', surgery_lr, adam_wd),
         ('adam_surgery_nodecay', surgery_lr, 0.0),
+        ('adam_lora_decay', eff_lora_lr, adam_wd),
+        ('adam_lora_nodecay', eff_lora_lr, 0.0),
     ):
         if parts[key]:
             adam_groups.append(dict(params=[p for _, p in parts[key]], lr=lr, base_lr=lr, weight_decay=wd))

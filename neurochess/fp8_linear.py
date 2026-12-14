@@ -75,18 +75,49 @@ class FP8Linear(nn.Module):
         return F.linear(x, self.weight, self.bias)
 
 
+def _maybe_wrap_fp8(mod: nn.Module) -> tuple[nn.Module, int]:
+    """Convert an ``nn.Linear`` (or ``LoopLoRALinear.base``) to ``FP8Linear`` when 16-aligned."""
+    if isinstance(mod, nn.Linear):
+        if mod.in_features % 16 == 0 and mod.out_features % 16 == 0:
+            return FP8Linear(mod), 1
+        return mod, 0
+    if hasattr(mod, 'base') and isinstance(mod.base, nn.Linear):
+        base = mod.base
+        if base.in_features % 16 == 0 and base.out_features % 16 == 0:
+            mod.base = FP8Linear(base)
+            return mod, 1
+    return mod, 0
+
+
 def convert_blocks_to_fp8(model: nn.Module) -> int:
-    """Replace Transformer block ``qkv``, ``out``, and ``ff`` projections with ``FP8Linear``."""
+    """Replace Transformer block ``qkv``, ``out``, and FFN base projections with ``FP8Linear``.
+
+    Supports both V3 ``model.blocks`` and V4 ``prelude`` / ``core`` / ``coda`` blocks.
+    For ``LoopLoRALinear`` layers, only the shared ``.base`` projection is converted
+    to FP8 while per-loop LoRA adapters remain in high precision.
+    """
     replaced = 0
-    for block in model.blocks:
-        if isinstance(block.qkv, nn.Linear):
-            block.qkv = FP8Linear(block.qkv)
-            replaced += 1
-        if isinstance(block.out, nn.Linear):
-            block.out = FP8Linear(block.out)
-            replaced += 1
-        for idx in (0, 2):
-            if isinstance(block.ff[idx], nn.Linear):
-                block.ff[idx] = FP8Linear(block.ff[idx])
-                replaced += 1
+    containers = []
+    if hasattr(model, 'blocks'):
+        containers.append(model.blocks)
+    for attr in ('prelude', 'core', 'coda'):
+        if hasattr(model, attr):
+            containers.append(getattr(model, attr))
+
+    for blocks in containers:
+        for block in blocks:
+            for attr in ('qkv', 'out', 'ff_gate', 'ff_up', 'ff_down'):
+                if hasattr(block, attr) and getattr(block, attr) is not None:
+                    new_mod, cnt = _maybe_wrap_fp8(getattr(block, attr))
+                    if cnt:
+                        setattr(block, attr, new_mod)
+                        replaced += cnt
+            ff = getattr(block, 'ff', None)
+            if ff is not None:
+                for idx in (0, 2):
+                    if idx < len(ff):
+                        new_mod, cnt = _maybe_wrap_fp8(ff[idx])
+                        if cnt:
+                            ff[idx] = new_mod
+                            replaced += cnt
     return replaced

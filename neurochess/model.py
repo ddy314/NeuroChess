@@ -222,12 +222,22 @@ class NeuroChessModel(nn.Module):
                     q_config=asdict(self.q_head.config), model=self.state_dict())
 
 
-def load_model(path, device='cpu', use_ema: bool = False) -> NeuroChessModel:
-    """Load a released or training ``.pt`` checkpoint in eval mode."""
+def load_model(path, device='cpu', use_ema: bool = False):
+    """Load a released or training ``.pt`` checkpoint (V3 or V4 looped) in eval mode."""
     state = torch.load(path, map_location='cpu', weights_only=False)
-    if state.get('architecture') != NeuroChessModel.architecture:
-        raise ValueError(f'{path} is not a NeuroChess {NeuroChessModel.architecture} checkpoint')
-    model = NeuroChessModel(ModelConfig(**state['model_config']), QHeadConfig(**state['q_config']))
+    arch = state.get('architecture')
+    if arch == NeuroChessModel.architecture:
+        model = NeuroChessModel(ModelConfig(**state['model_config']), QHeadConfig(**state['q_config']))
+    elif arch == 'looped_transformer_v4':
+        from .looped_model import LoopedModelConfig, LoopedNeuroChessModel
+
+        model = LoopedNeuroChessModel(
+            LoopedModelConfig(**state['model_config']),
+            QHeadConfig(**state['q_config']),
+        )
+    else:
+        raise ValueError(f'{path} has unsupported NeuroChess architecture: {arch!r}')
+
     weights = dict(state['model'])
     if use_ema:
         ema = state.get('ema')

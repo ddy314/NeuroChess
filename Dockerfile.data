@@ -1,0 +1,23 @@
+FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends aria2 ca-certificates curl rclone zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL --retry 3 -o /tmp/stockfish.tar \
+        https://github.com/official-stockfish/Stockfish/releases/download/sf_18/stockfish-ubuntu-x86-64.tar \
+    && echo '5c6f38b02a4da5f3ffe763f27da6c3e743eebefd92b50cb3661623b96696adff  /tmp/stockfish.tar' | sha256sum -c - \
+    && tar -xf /tmp/stockfish.tar -C /usr/local/bin --strip-components=1 stockfish/stockfish-ubuntu-x86-64 \
+    && mv /usr/local/bin/stockfish-ubuntu-x86-64 /usr/local/bin/stockfish \
+    && rm /tmp/stockfish.tar
+
+RUN python -m pip install --no-cache-dir numpy==2.2.6 chess==1.11.2 pyarrow==23.0.1 zstandard==0.25.0
+
+WORKDIR /app
+COPY neurochess/__init__.py neurochess/encoding.py neurochess/records.py neurochess/targets.py \
+     neurochess/lc0_decode.py neurochess/lc0_teacher.py neurochess/calibration.fen neurochess/
+COPY scripts/__init__.py scripts/data_worker.py scripts/raw_stream.py scripts/data_shards.py \
+     scripts/prepare_local_data.py scripts/convert_kovax.py scripts/build_iron_gate.py \
+     scripts/prepare_fresh_v4.py scripts/
+CMD ["python", "-m", "scripts.data_worker", "--help"]

@@ -1,0 +1,6 @@
+**
+!neurochess/
+!neurochess/*.py
+!neurochess/calibration.fen
+!scripts/
+!scripts/*.py

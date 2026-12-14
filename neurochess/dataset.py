@@ -2,107 +2,20 @@
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
+import io
 import json
 import math
 from pathlib import Path
 
 import numpy as np
-from numpy.lib import format as npy_format
 import torch
 from torch.nn import functional as F
 
 from .encoding import MAX_MOVES, encode, legal_ids, position_key
-
-FLAG_POLICY_SET = 1
-FLAG_FULL_ACTION = 2
-
-DTYPE = np.dtype([
-    ('tokens', 'u1', (64,)),
-    ('meta', '<f4', (12,)),
-    ('moves', '<i2', (MAX_MOVES,)),
-    ('policy', '<f2', (MAX_MOVES,)),
-    ('q', '<f2', (MAX_MOVES,)),
-    ('qmask', '?', (MAX_MOVES,)),
-    ('value', '<f4', (3,)),
-    ('value_weight', '<f4'),
-    ('key', 'u1', (16,)),
-    ('flags', 'u1'),
-])
+from .records import DTYPE, FLAG_FULL_ACTION, FLAG_POLICY_SET, ShardWriter, empty_record, read_npy_header
 
 HEADS = ('policy', 'q', 'value')
-
-
-def empty_record(board) -> tuple[np.ndarray, list]:
-    """Allocate one history-masked training row and return ``(row, legal_moves)``."""
-    row = np.zeros((), dtype=DTYPE)
-    row['tokens'], row['meta'] = encode(board)
-    row['meta'][[5, 6, 7, 10]] = 0.0  # history-free normalization
-    moves, ids = legal_ids(board)
-    if not moves:
-        raise ValueError('Terminal positions have no legal moves')
-    row['moves'] = -1
-    row['moves'][:len(ids)] = ids
-    row['key'] = np.frombuffer(position_key(board), dtype=np.uint8)
-    row['flags'] = 0
-    return row, moves
-
-
-class ShardWriter:
-    """Write ``train-*.npy``, ``val-*.npy``, ``test-*.npy`` fixed-width shards."""
-
-    def __init__(self, root: str | Path, shard_size: int = 16384):
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.shard_size = shard_size
-        self.buffers: dict[str, list[np.ndarray]] = {'train': [], 'val': [], 'test': []}
-        self.counts: dict[str, int] = {'train': 0, 'val': 0, 'test': 0}
-        self.shards: dict[str, int] = {
-            split: len(list(self.root.glob(f'{split}-*.npy')))
-            for split in ('train', 'val', 'test')
-        }
-
-    def add(self, split: str, row: np.ndarray):
-        self.buffers[split].append(row)
-        self.counts[split] += 1
-        if len(self.buffers[split]) >= self.shard_size:
-            self.flush(split)
-
-    def flush(self, split: str):
-        buf = self.buffers[split]
-        if not buf:
-            return
-        arr = np.asarray(buf, dtype=DTYPE)
-        out = self.root / f'{split}-{self.shards[split]:06d}.npy'
-        tmp = self.root / f'{split}-{self.shards[split]:06d}.tmp.npy'
-        np.save(tmp, arr, allow_pickle=False)
-        tmp.replace(out)
-        self.shards[split] += 1
-        buf.clear()
-
-    def close(self, provenance: dict | None = None) -> dict:
-        for split in ('train', 'val', 'test'):
-            self.flush(split)
-        manifest = dict(
-            schema=2,
-            counts=dict(self.counts),
-            row_bytes=DTYPE.itemsize,
-            provenance=provenance or {},
-        )
-        (self.root / 'manifest.json').write_text(json.dumps(manifest, indent=2))
-        return manifest
-
-
-def read_npy_header(path: Path) -> tuple[tuple[int, ...], np.dtype]:
-    """Read (.npy shape, dtype) without keeping an open file descriptor or mmap."""
-    with path.open('rb') as f:
-        ver = npy_format.read_magic(f)
-        if ver == (1, 0):
-            shape, _, dtype = npy_format.read_array_header_1_0(f)
-        elif ver == (2, 0):
-            shape, _, dtype = npy_format.read_array_header_2_0(f)
-        else:
-            shape, _, dtype = npy_format._read_array_header(f, ver)
-    return shape, dtype
 
 
 class EpochSourcePool:
@@ -111,13 +24,18 @@ class EpochSourcePool:
     def __init__(self, path: str | Path, seed: int, max_epochs: float | None = None):
         self.path = Path(path)
         self.max_epochs = max_epochs
-        self.files = sorted(self.path.glob('train-*.npy'))
+        index = self.path / 'train-index.json'
+        self.refs = json.loads(index.read_text()) if index.exists() else None
+        self.index_digest = hashlib.sha256(index.read_bytes()).hexdigest() if index.exists() else None
+        self.files = ([self.path / item['index'] for item in self.refs]
+                      if self.refs is not None else sorted(self.path.glob('train-*.npy')))
         if not self.files:
             raise ValueError(f'No train-*.npy shards found in {self.path}')
         self.shard_lengths: list[int] = []
         for p in self.files:
             shape, dtype = read_npy_header(p)
-            if dtype != DTYPE or len(shape) != 1:
+            expected = np.dtype('<u4') if self.refs is not None else DTYPE
+            if dtype != expected or len(shape) != 1 or not shape[0]:
                 raise ValueError(f'Incompatible shard dtype in {p}')
             self.shard_lengths.append(int(shape[0]))
         self.total = sum(self.shard_lengths)
@@ -146,7 +64,26 @@ class EpochSourcePool:
         if self._cur_shard_idx == shard_idx and self._cur_array is not None:
             return self._cur_array
         self.close()
-        self._cur_array = np.load(self.files[shard_idx], mmap_mode='r', allow_pickle=False)
+        if self.refs is None:
+            self._cur_array = np.load(self.files[shard_idx], mmap_mode='r', allow_pickle=False)
+        else:
+            from scripts.data_shards import decode
+            ref = self.refs[shard_idx]
+            path = self.path / ref['path']
+            blob = path.read_bytes()
+            if hashlib.sha256(blob).hexdigest() != ref['sha256']:
+                raise RuntimeError(f'Changed training shard: {path}')
+            if path.suffix == '.zst':
+                rows = decode(blob)
+            else:
+                rows = np.load(io.BytesIO(blob), allow_pickle=False)
+            index_blob = self.files[shard_idx].read_bytes()
+            if hashlib.sha256(index_blob).hexdigest() != ref['index_sha256']:
+                raise RuntimeError(f'Changed row index: {self.files[shard_idx]}')
+            idx = np.load(io.BytesIO(index_blob), allow_pickle=False)
+            if rows.dtype != DTYPE or rows.ndim != 1 or len(idx) != ref['rows'] or idx.max() >= len(rows):
+                raise RuntimeError(f'Invalid indexed shard: {path}')
+            self._cur_array = rows[idx]
         self._cur_shard_idx = shard_idx
         return self._cur_array
 
@@ -193,6 +130,7 @@ class EpochSourcePool:
 
     def state(self) -> dict:
         return dict(
+            index_digest=self.index_digest,
             files=[str(p.name) for p in self.files],
             total=self.total,
             epoch=self.epoch,
@@ -205,6 +143,8 @@ class EpochSourcePool:
         )
 
     def restore(self, s: dict):
+        if s.get('index_digest') != self.index_digest:
+            raise ValueError(f'Dataset index changed for {self.path}, cannot exact-resume')
         if [p.name for p in self.files] != s['files'] or self.total != s['total']:
             raise ValueError(f'Dataset files changed for {self.path}, cannot exact-resume')
         self.epoch = int(s['epoch'])

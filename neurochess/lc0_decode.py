@@ -7,7 +7,7 @@ import struct
 import chess
 import numpy as np
 
-from .dataset import DTYPE, empty_record
+from .records import DTYPE, empty_record
 
 V6_RECORD_SIZE = 8356
 _V6_HEADER_FMT = '<2I'
