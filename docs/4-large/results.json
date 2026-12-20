@@ -260,6 +260,32 @@
         "p95_ms": 988.56,
         "nps": 8158.5
       }
+    },
+    "inference_int8_by_batch": {
+      "1": {
+        "batch": 1,
+        "median_ms": 1.381,
+        "p95_ms": 1.468,
+        "pos_per_sec": 724.3
+      },
+      "8": {
+        "batch": 8,
+        "median_ms": 1.841,
+        "p95_ms": 1.855,
+        "pos_per_sec": 4344.9
+      },
+      "32": {
+        "batch": 32,
+        "median_ms": 4.458,
+        "p95_ms": 4.489,
+        "pos_per_sec": 7178.1
+      },
+      "64": {
+        "batch": 64,
+        "median_ms": 8.936,
+        "p95_ms": 8.975,
+        "pos_per_sec": 7161.9
+      }
     }
   },
   "NeuroChess V3": {
@@ -496,6 +522,32 @@
         "mean_ms": 1002.3,
         "p95_ms": 1669.79,
         "nps": 4086.6
+      }
+    },
+    "inference_int8_by_batch": {
+      "1": {
+        "batch": 1,
+        "median_ms": 1.85,
+        "p95_ms": 1.867,
+        "pos_per_sec": 540.4
+      },
+      "8": {
+        "batch": 8,
+        "median_ms": 3.232,
+        "p95_ms": 3.253,
+        "pos_per_sec": 2475.1
+      },
+      "32": {
+        "batch": 32,
+        "median_ms": 9.396,
+        "p95_ms": 9.583,
+        "pos_per_sec": 3405.7
+      },
+      "64": {
+        "batch": 64,
+        "median_ms": 20.965,
+        "p95_ms": 21.083,
+        "pos_per_sec": 3052.7
       }
     }
   }

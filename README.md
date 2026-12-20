@@ -6,6 +6,8 @@ You can inspect a position in Python, run the C++/CUDA engine in a UCI chess GUI
 
 **Latest model · [NeuroChess 4 Large](docs/4-large/)** — [Download weights](https://huggingface.co/natsu314/NeuroChess-4-Large) · [Quick start](#quick-start) · [All releases](#model-releases)
 
+On an RTX 4060 Laptop GPU, 4 Large evaluates a single position in **1.381 ms** (median, TensorRT INT8) and processes **7,178 positions/s** at batch size 32. It scored **61.7%** against V3 over 64 games at 2,048 simulations per move. [See performance measurements](docs/4-large/#inference-and-search).
+
 <p align="center">
   <img src="docs/assets/mascot.png" alt="NeuroChess mascot" width="440">
 </p>
@@ -27,7 +29,7 @@ The examples below use **NeuroChess 4 Large** and Python 3.11+. For V3 or V1, us
 
 ### Evaluate a position on CPU
 
-Try the position before White’s queen sacrifice in [game 39 against Stockfish 18](docs/4-large/vs-sf18.pgn).
+This example evaluates the starting position without tree search.
 
 ```bash
 git clone https://github.com/ddy314/NeuroChess.git
@@ -39,11 +41,10 @@ mkdir -p models
 curl -fL -o models/neurochess-4-large.pt \
   https://huggingface.co/natsu314/NeuroChess-4-Large/resolve/main/neurochess-4-large.pt
 echo '4461c0517dcfa1b25218318b1a2c2e7c477e88ee6da591a7681e6c72fcfe4406  models/neurochess-4-large.pt' | sha256sum -c -
-python -m neurochess.predict --device cpu --model models/neurochess-4-large.pt \
-  --fen '6rk/3nqrpp/2p1p3/2PpBpR1/3P3Q/1P3P1P/5P1K/6R1 w - - 1 30'
+python -m neurochess.predict --device cpu --model models/neurochess-4-large.pt
 ```
 
-The raw network ranks **Qxh7+** first (prior 0.663). The game continued 30... Kxh7 31. Rh5#.
+The output includes win, draw and loss probabilities, move priors and action values. Pass `--fen "<FEN>"` to evaluate another position.
 
 ### Play over UCI
 
