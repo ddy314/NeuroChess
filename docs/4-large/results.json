@@ -745,5 +745,72 @@
         "2048": 6906
       }
     }
+  },
+  "bradley_terry_mle": {
+    "anchor": "Stockfish 18 @ 8,000 nodes = 0.0 Elo",
+    "total_matchups": 22,
+    "total_games": 1408,
+    "log2_scaling_slope_elo": 59.43,
+    "log2_scaling_intercept_at_1024": 40.71,
+    "log2_scaling_r2": 0.9696,
+    "tier_names": {
+      "1024": "Minimal",
+      "2048": "Low",
+      "4096": "Medium",
+      "8192": "High",
+      "16384": "Max"
+    },
+    "NeuroChess 4 Large": {
+      "1024": {
+        "tier": "Minimal",
+        "elo": 39.3,
+        "se": 36.8
+      },
+      "2048": {
+        "tier": "Low",
+        "elo": 84.0,
+        "se": 30.6
+      },
+      "4096": {
+        "tier": "Medium",
+        "elo": 180.1,
+        "se": 39.6
+      },
+      "8192": {
+        "tier": "High",
+        "elo": 232.0,
+        "se": 50.3
+      },
+      "16384": {
+        "tier": "Max",
+        "elo": 262.4,
+        "se": 57.5
+      }
+    },
+    "NeuroChess V3": {
+      "2048": {
+        "tier": "Low",
+        "elo": -15.6,
+        "se": 32.0
+      },
+      "4096": {
+        "tier": "Medium",
+        "elo": 38.3,
+        "se": 54.9
+      },
+      "8192": {
+        "tier": "High",
+        "elo": 89.1,
+        "se": 74.6
+      }
+    },
+    "Stockfish 18": {
+      "4000": -157.3,
+      "8000": 0.0,
+      "16000": 125.0,
+      "32000": 226.7,
+      "64000": 287.3,
+      "128000": 357.0
+    }
   }
 }
