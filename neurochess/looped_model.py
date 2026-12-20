@@ -44,6 +44,8 @@ class LoopedModelConfig:
     use_loop_emb: bool = True
     qk_norm: bool = False
     extra_loop_mode: str = 'last_lora'  # 'last_lora' | 'shared_only'
+    extra_res_scale_start: int = 0
+    extra_res_scale_init: float = 0.25
     head_width: int = 192
     history_free: bool = True
     dropout: float = 0.0
@@ -64,6 +66,8 @@ def _validate_config(cfg: LoopedModelConfig) -> LoopedModelConfig:
         raise ValueError(f'Unsupported inject_mode: {cfg.inject_mode!r}')
     if cfg.extra_loop_mode not in ('last_lora', 'shared_only'):
         raise ValueError(f'Unsupported extra_loop_mode: {cfg.extra_loop_mode!r}')
+    if cfg.extra_res_scale_start < 0:
+        raise ValueError(f'extra_res_scale_start must be >= 0, got {cfg.extra_res_scale_start}')
     return cfg
 
 
@@ -391,9 +395,15 @@ class RecurrentBlock(nn.Module):
         self.is_recurrent = bool(is_recurrent)
         self.ffn_type = c.ffn_type
         self.extra_loop_mode = c.extra_loop_mode
+        self.extra_res_scale_start = int(c.extra_res_scale_start) if is_recurrent else 0
         num_slots = c.max_lora_loops if is_recurrent else 0
         attn_lora = is_recurrent and c.lora_on_attn
         ffn_lora = is_recurrent and c.lora_on_ffn
+
+        if is_recurrent and self.extra_res_scale_start > 0:
+            self.extra_res_scale = nn.Parameter(torch.full((2, c.width), float(c.extra_res_scale_init)))
+        else:
+            self.register_parameter('extra_res_scale', None)
 
         if is_recurrent and c.per_loop_norm:
             self.norm1 = nn.ModuleList([nn.LayerNorm(c.width) for _ in range(num_slots)])
@@ -497,6 +507,8 @@ class RecurrentBlock(nn.Module):
             bias = smol if bias is None else bias + smol
         attn_raw = F.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(b, s, d)
         attn_out = _call_linear(self.out, attn_raw, loop_idx, extra)
+        if self.extra_res_scale is not None and loop_idx is not None and loop_idx >= self.extra_res_scale_start:
+            attn_out = attn_out * self.extra_res_scale[0].to(attn_out.dtype)
         if self.drop is not None:
             attn_out = self.drop(attn_out)
         x = x + attn_out
@@ -511,6 +523,8 @@ class RecurrentBlock(nn.Module):
             assert self.ff is not None
             ff_h = self.ff[1](_call_linear(self.ff[0], h2, loop_idx, extra))
             ff_out = _call_linear(self.ff[2], ff_h, loop_idx, extra)
+        if self.extra_res_scale is not None and loop_idx is not None and loop_idx >= self.extra_res_scale_start:
+            ff_out = ff_out * self.extra_res_scale[1].to(ff_out.dtype)
         if self.drop is not None:
             ff_out = self.drop(ff_out)
         return x + ff_out
@@ -526,10 +540,24 @@ class RecurrentBlock(nn.Module):
             dst.bias.copy_(src.bias.detach())
             return dst
 
+        def _fold_res_scale(lin: nn.Linear, scale_vec: torch.Tensor) -> None:
+            s = scale_vec.detach().float()
+            lin.weight.copy_((lin.weight.detach().float() * s[:, None]).to(lin.weight.dtype))
+            if lin.bias is not None:
+                lin.bias.copy_((lin.bias.detach().float() * s).to(lin.bias.dtype))
+
+        use_extra_scale = (
+            self.extra_res_scale is not None
+            and loop_idx is not None
+            and loop_idx >= self.extra_res_scale_start
+        )
+
         n1 = _copy_norm(self._get_norm(self.norm1, loop_idx))
         n2 = _copy_norm(self._get_norm(self.norm2, loop_idx))
         qkv = _to_static_linear(self.qkv, loop_idx, extra)
         out = _to_static_linear(self.out, loop_idx, extra)
+        if use_extra_scale:
+            _fold_res_scale(out, self.extra_res_scale[0])
 
         rb_src = self._get_rel_bias(loop_idx)
         rb = nn.Parameter(rb_src.detach().clone()) if rb_src is not None else None
@@ -539,19 +567,25 @@ class RecurrentBlock(nn.Module):
 
         if self.ffn_type == 'swiglu':
             assert self.ff_gate is not None and self.ff_up is not None and self.ff_down is not None
+            ff_down = _to_static_linear(self.ff_down, loop_idx, extra)
+            if use_extra_scale:
+                _fold_res_scale(ff_down, self.extra_res_scale[1])
             return StaticV4Block(
                 heads=self.heads, ffn_type='swiglu',
                 norm1=n1, qkv=qkv, out=out, norm2=n2,
                 rel_bias=rb, smolgen=smol, q_norm=qn, k_norm=kn,
                 ff_gate=_to_static_linear(self.ff_gate, loop_idx, extra),
                 ff_up=_to_static_linear(self.ff_up, loop_idx, extra),
-                ff_down=_to_static_linear(self.ff_down, loop_idx, extra),
+                ff_down=ff_down,
             )
         assert self.ff is not None
+        ff_out_lin = _to_static_linear(self.ff[2], loop_idx, extra)
+        if use_extra_scale:
+            _fold_res_scale(ff_out_lin, self.extra_res_scale[1])
         ff_seq = nn.Sequential(
             _to_static_linear(self.ff[0], loop_idx, extra),
             nn.GELU(approximate='tanh'),
-            _to_static_linear(self.ff[2], loop_idx, extra),
+            ff_out_lin,
         )
         return StaticV4Block(
             heads=self.heads, ffn_type='gelu',

@@ -71,7 +71,8 @@ def test_v4_presets_param_counts_and_forward_masking():
 
 @pytest.mark.parametrize('ffn_type', ['gelu', 'swiglu'])
 @pytest.mark.parametrize('extra_mode', ['last_lora', 'shared_only'])
-def test_unroll_for_export_exact_equivalence_and_variants(ffn_type, extra_mode):
+@pytest.mark.parametrize("scale_start", [0, 2])
+def test_unroll_for_export_exact_equivalence_and_variants(ffn_type, extra_mode, scale_start):
     torch.manual_seed(7)
     cfg = LoopedModelConfig(
         preset='custom',
@@ -93,6 +94,7 @@ def test_unroll_for_export_exact_equivalence_and_variants(ffn_type, extra_mode):
         use_loop_emb=True,
         qk_norm=(ffn_type == 'swiglu'),
         extra_loop_mode=extra_mode,
+        extra_res_scale_start=scale_start,
         head_width=16,
     )
     model = LoopedNeuroChessModel(cfg, QHeadConfig(width=16, bins=16)).eval()

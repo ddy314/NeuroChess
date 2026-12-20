@@ -1,0 +1,502 @@
+{
+  "matches_2048_sims_sf18_8000_nodes": {
+    "vs-v3": {
+      "wins": 20,
+      "draws": 39,
+      "losses": 5,
+      "score": 0.6171875
+    },
+    "vs-sf18": {
+      "wins": 26,
+      "draws": 31,
+      "losses": 7,
+      "score": 0.6484375
+    },
+    "v3-vs-sf18": {
+      "wins": 15,
+      "draws": 27,
+      "losses": 22,
+      "score": 0.4453125
+    }
+  },
+  "fp32_top1_by_loops": {
+    "1": 0.541,
+    "2": 0.661,
+    "4": 0.727,
+    "8": 0.629
+  },
+  "NeuroChess 4 Large": {
+    "iron_gate_int8": {
+      "overall": {
+        "positions": 1000,
+        "policy_top1": 0.732,
+        "policy_top3": 0.905,
+        "policy_ce": 2.041999373199536,
+        "policy_kl": 0.7142966979362774,
+        "in_top5_rate": 0.886,
+        "policy_regret": 0.05552789688110352,
+        "blunder_rate_15": 0.091,
+        "q_prior_regret": 0.05266375179290772,
+        "q_prior_blunder_rate_15": 0.087,
+        "q_mae": 0.13834692769075435,
+        "q_pair_acc": 0.8399502257799673,
+        "value_mae": 0.15213606632045382,
+        "value_brier": 0.12096197806467877,
+        "composite_score": 0.22710126978316145
+      },
+      "buckets": {
+        "endgame_6_14": {
+          "positions": 350,
+          "policy_top1": 0.8057142857142857,
+          "policy_top3": 0.94,
+          "policy_ce": 2.008737856199029,
+          "policy_kl": 0.6244199591534041,
+          "in_top5_rate": 0.8914285714285715,
+          "policy_regret": 0.026397440229143417,
+          "blunder_rate_15": 0.03428571428571429,
+          "q_prior_regret": 0.02547175216674805,
+          "q_prior_blunder_rate_15": 0.03142857142857143,
+          "q_mae": 0.13129098991242547,
+          "q_pair_acc": 0.7817502986857826,
+          "value_mae": 0.1374922943417158,
+          "value_brier": 0.10806034266908457,
+          "composite_score": 0.1735249584395881
+        },
+        "middlegame": {
+          "positions": 300,
+          "policy_top1": 0.65,
+          "policy_top3": 0.87,
+          "policy_ce": 2.341171345750236,
+          "policy_kl": 0.8915832122123479,
+          "in_top5_rate": 0.84,
+          "policy_regret": 0.03888481140136719,
+          "blunder_rate_15": 0.06,
+          "q_prior_regret": 0.03702440897623698,
+          "q_prior_blunder_rate_15": 0.06333333333333334,
+          "q_mae": 0.11196438093607625,
+          "q_pair_acc": 0.8467467804731955,
+          "value_mae": 0.1313627724893164,
+          "value_brier": 0.07774056874396952,
+          "composite_score": 0.179060592602182
+        },
+        "post_opening": {
+          "positions": 100,
+          "policy_top1": 0.51,
+          "policy_top3": 0.76,
+          "policy_ce": 2.3192690918073633,
+          "policy_kl": 0.7754493092936472,
+          "in_top5_rate": 0.84,
+          "policy_regret": 0.08118206787109376,
+          "blunder_rate_15": 0.2,
+          "q_prior_regret": 0.08001174926757812,
+          "q_prior_blunder_rate_15": 0.19,
+          "q_mae": 0.11526265288051217,
+          "q_pair_acc": 0.8025608465608465,
+          "value_mae": 0.07853150446294847,
+          "value_brier": 0.07195270113609067,
+          "composite_score": 0.21808502117661316
+        },
+        "tactical": {
+          "positions": 250,
+          "policy_top1": 0.816,
+          "policy_top3": 0.956,
+          "policy_ce": 1.6186512424962738,
+          "policy_kl": 0.6029192705580675,
+          "in_top5_rate": 0.952,
+          "policy_regret": 0.10602057037353516,
+          "blunder_rate_15": 0.164,
+          "q_prior_regret": 0.09856056365966796,
+          "q_prior_blunder_rate_15": 0.152,
+          "q_mae": 0.1891180066101253,
+          "q_pair_acc": 0.8794047619047618,
+          "value_mae": 0.22700712443105395,
+          "value_brier": 0.210493669574797,
+          "composite_score": 0.36336341772395875
+        }
+      }
+    },
+    "search_2048": {
+      "zpts": {
+        "positions": 30,
+        "passed": 20,
+        "pct": 66.66666666666667,
+        "elapsed_s": 7.2
+      },
+      "fortresses": {
+        "total_lines": 169,
+        "move_tested": 158,
+        "move_passed": 65,
+        "move_pct": 41.139240506329116
+      },
+      "sts": {
+        "positions": 1500,
+        "score": 12276,
+        "max_score": 15000,
+        "pct": 81.84,
+        "top1": 1074,
+        "elapsed_s": 478.8,
+        "themes": {
+          "STS01_Undermine": {
+            "score": 788,
+            "max": 1000,
+            "top1": 74,
+            "count": 100
+          },
+          "STS02_Open Files and Diagonals": {
+            "score": 796,
+            "max": 1000,
+            "top1": 71,
+            "count": 100
+          },
+          "STS03_Knight Outposts/Repositioning/Centralization": {
+            "score": 832,
+            "max": 990,
+            "top1": 76,
+            "count": 99
+          },
+          "STS03_Knight Outposts/Centralization/Repositioning": {
+            "score": 4,
+            "max": 10,
+            "top1": 0,
+            "count": 1
+          },
+          "STS04_Square Vacancy": {
+            "score": 823,
+            "max": 1000,
+            "top1": 71,
+            "count": 100
+          },
+          "STS05_Bishop vs Knight": {
+            "score": 850,
+            "max": 1000,
+            "top1": 77,
+            "count": 100
+          },
+          "STS06_Recapturing": {
+            "score": 889,
+            "max": 1000,
+            "top1": 75,
+            "count": 100
+          },
+          "STS07_Offer of Simplification": {
+            "score": 749,
+            "max": 1000,
+            "top1": 62,
+            "count": 100
+          },
+          "STS08_AKPC": {
+            "score": 808,
+            "max": 1000,
+            "top1": 69,
+            "count": 100
+          },
+          "STS09_Advancement of a/b/c pawns": {
+            "score": 806,
+            "max": 1000,
+            "top1": 70,
+            "count": 100
+          },
+          "STS10_Simplification": {
+            "score": 866,
+            "max": 1000,
+            "top1": 79,
+            "count": 100
+          },
+          "STS11_King Activity": {
+            "score": 811,
+            "max": 1000,
+            "top1": 72,
+            "count": 100
+          },
+          "STS12_Center Control": {
+            "score": 775,
+            "max": 1000,
+            "top1": 68,
+            "count": 100
+          },
+          "STS13_Pawn Play in the Center": {
+            "score": 860,
+            "max": 1000,
+            "top1": 76,
+            "count": 100
+          },
+          "STS14_7th Rank": {
+            "score": 814,
+            "max": 1000,
+            "top1": 71,
+            "count": 100
+          },
+          "STS15_AT": {
+            "score": 805,
+            "max": 1000,
+            "top1": 63,
+            "count": 100
+          }
+        }
+      }
+    },
+    "latency": {
+      "64": {
+        "med_ms": 11.63,
+        "mean_ms": 11.7,
+        "p95_ms": 12.57,
+        "nps": 5470.9
+      },
+      "512": {
+        "med_ms": 68.42,
+        "mean_ms": 65.9,
+        "p95_ms": 74.89,
+        "nps": 7769.7
+      },
+      "2048": {
+        "med_ms": 245.45,
+        "mean_ms": 252.34,
+        "p95_ms": 421.94,
+        "nps": 8115.9
+      },
+      "4096": {
+        "med_ms": 480.21,
+        "mean_ms": 502.05,
+        "p95_ms": 988.56,
+        "nps": 8158.5
+      }
+    }
+  },
+  "NeuroChess V3": {
+    "iron_gate_int8": {
+      "overall": {
+        "positions": 1000,
+        "policy_top1": 0.698,
+        "policy_top3": 0.887,
+        "policy_ce": 2.0663173027085096,
+        "policy_kl": 0.7386146274452512,
+        "in_top5_rate": 0.885,
+        "policy_regret": 0.06441359634399414,
+        "blunder_rate_15": 0.102,
+        "q_prior_regret": 0.06719353199005126,
+        "q_prior_blunder_rate_15": 0.105,
+        "q_mae": 0.14192418447992922,
+        "q_pair_acc": 0.8361880815544609,
+        "value_mae": 0.1641700258825141,
+        "value_brier": 0.1351202809764629,
+        "composite_score": 0.2510574675202414
+      },
+      "buckets": {
+        "endgame_6_14": {
+          "positions": 350,
+          "policy_top1": 0.8,
+          "policy_top3": 0.9428571428571428,
+          "policy_ce": 2.0121800727155694,
+          "policy_kl": 0.6278621756699444,
+          "in_top5_rate": 0.8828571428571429,
+          "policy_regret": 0.02511927958897182,
+          "blunder_rate_15": 0.03428571428571429,
+          "q_prior_regret": 0.02538141087123326,
+          "q_prior_blunder_rate_15": 0.03428571428571429,
+          "q_mae": 0.12948078887428469,
+          "q_pair_acc": 0.7968083290663937,
+          "value_mae": 0.15165411119910488,
+          "value_brier": 0.12757041497910107,
+          "composite_score": 0.17837743506128323
+        },
+        "middlegame": {
+          "positions": 300,
+          "policy_top1": 0.6033333333333334,
+          "policy_top3": 0.8533333333333334,
+          "policy_ce": 2.3759221410803377,
+          "policy_kl": 0.9263340075424493,
+          "in_top5_rate": 0.8433333333333334,
+          "policy_regret": 0.04617232704162598,
+          "blunder_rate_15": 0.07,
+          "q_prior_regret": 0.04706137275695801,
+          "q_prior_blunder_rate_15": 0.07333333333333333,
+          "q_mae": 0.1251548113062357,
+          "q_pair_acc": 0.8203728661275832,
+          "value_mae": 0.14133089248944186,
+          "value_brier": 0.09182560439631562,
+          "composite_score": 0.20294586531794379
+        },
+        "post_opening": {
+          "positions": 100,
+          "policy_top1": 0.42,
+          "policy_top3": 0.73,
+          "policy_ce": 2.3114590238451393,
+          "policy_kl": 0.7676392413314231,
+          "in_top5_rate": 0.85,
+          "policy_regret": 0.08965205383300781,
+          "blunder_rate_15": 0.2,
+          "q_prior_regret": 0.09790221405029297,
+          "q_prior_blunder_rate_15": 0.21,
+          "q_mae": 0.11082685227040201,
+          "q_pair_acc": 0.8212063492063492,
+          "value_mae": 0.08039239740273806,
+          "value_brier": 0.05659643499009755,
+          "composite_score": 0.23421278569472434
+        },
+        "tactical": {
+          "positions": 250,
+          "policy_top1": 0.78,
+          "policy_top3": 0.912,
+          "policy_ce": 1.6725269301977805,
+          "policy_kl": 0.6567949582595742,
+          "in_top5_rate": 0.952,
+          "policy_regret": 0.13121977996826173,
+          "blunder_rate_15": 0.196,
+          "q_prior_regret": 0.13760561981201172,
+          "q_prior_blunder_rate_15": 0.2,
+          "q_mae": 0.19190711902007462,
+          "q_pair_acc": 0.8702005012531329,
+          "value_mae": 0.24261031790288412,
+          "value_brier": 0.22905324366349222,
+          "composite_score": 0.41728130833574695
+        }
+      }
+    },
+    "search_2048": {
+      "zpts": {
+        "positions": 30,
+        "passed": 20,
+        "pct": 66.66666666666667,
+        "elapsed_s": 13.4
+      },
+      "fortresses": {
+        "total_lines": 169,
+        "move_tested": 158,
+        "move_passed": 73,
+        "move_pct": 46.20253164556962
+      },
+      "sts": {
+        "positions": 1500,
+        "score": 11742,
+        "max_score": 15000,
+        "pct": 78.28,
+        "top1": 1006,
+        "elapsed_s": 928.9,
+        "themes": {
+          "STS01_Undermine": {
+            "score": 722,
+            "max": 1000,
+            "top1": 65,
+            "count": 100
+          },
+          "STS02_Open Files and Diagonals": {
+            "score": 723,
+            "max": 1000,
+            "top1": 64,
+            "count": 100
+          },
+          "STS03_Knight Outposts/Repositioning/Centralization": {
+            "score": 786,
+            "max": 990,
+            "top1": 69,
+            "count": 99
+          },
+          "STS03_Knight Outposts/Centralization/Repositioning": {
+            "score": 4,
+            "max": 10,
+            "top1": 0,
+            "count": 1
+          },
+          "STS04_Square Vacancy": {
+            "score": 752,
+            "max": 1000,
+            "top1": 63,
+            "count": 100
+          },
+          "STS05_Bishop vs Knight": {
+            "score": 818,
+            "max": 1000,
+            "top1": 73,
+            "count": 100
+          },
+          "STS06_Recapturing": {
+            "score": 856,
+            "max": 1000,
+            "top1": 72,
+            "count": 100
+          },
+          "STS07_Offer of Simplification": {
+            "score": 718,
+            "max": 1000,
+            "top1": 55,
+            "count": 100
+          },
+          "STS08_AKPC": {
+            "score": 803,
+            "max": 1000,
+            "top1": 69,
+            "count": 100
+          },
+          "STS09_Advancement of a/b/c pawns": {
+            "score": 749,
+            "max": 1000,
+            "top1": 65,
+            "count": 100
+          },
+          "STS10_Simplification": {
+            "score": 809,
+            "max": 1000,
+            "top1": 71,
+            "count": 100
+          },
+          "STS11_King Activity": {
+            "score": 826,
+            "max": 1000,
+            "top1": 72,
+            "count": 100
+          },
+          "STS12_Center Control": {
+            "score": 783,
+            "max": 1000,
+            "top1": 70,
+            "count": 100
+          },
+          "STS13_Pawn Play in the Center": {
+            "score": 826,
+            "max": 1000,
+            "top1": 74,
+            "count": 100
+          },
+          "STS14_7th Rank": {
+            "score": 768,
+            "max": 1000,
+            "top1": 64,
+            "count": 100
+          },
+          "STS15_AT": {
+            "score": 799,
+            "max": 1000,
+            "top1": 60,
+            "count": 100
+          }
+        }
+      }
+    },
+    "latency": {
+      "64": {
+        "med_ms": 21.97,
+        "mean_ms": 21.89,
+        "p95_ms": 23.54,
+        "nps": 2923.3
+      },
+      "512": {
+        "med_ms": 141.63,
+        "mean_ms": 138.56,
+        "p95_ms": 175.0,
+        "nps": 3695.2
+      },
+      "2048": {
+        "med_ms": 507.09,
+        "mean_ms": 518.65,
+        "p95_ms": 880.62,
+        "nps": 3948.7
+      },
+      "4096": {
+        "med_ms": 996.97,
+        "mean_ms": 1002.3,
+        "p95_ms": 1669.79,
+        "nps": 4086.6
+      }
+    }
+  }
+}
