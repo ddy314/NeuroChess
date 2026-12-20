@@ -17,6 +17,12 @@ NeuroChess is a chess engine pairing neural position evaluation with native C++/
   <img src="docs/4-large/charts/strength-scaling.svg" alt="NeuroChess 4 Large playing strength by search tier" width="100%">
 </p>
 
+Across strategic and position suites, 4 Large gains **+534 points** on STS (leading in 13 of 15 themes) and lifts Iron Gate policy top-1 from **69.8%** to **73.2%**, led by **+9.0 pp** in post-opening positions.
+
+<p align="center">
+  <img src="docs/4-large/charts/benchmarks.svg" alt="NeuroChess 4 Large vs V3 benchmark comparison" width="100%">
+</p>
+
 The [NeuroChess 4 Large report](docs/4-large/) covers search-tier ratings, strategic and tactical benchmarks, checkpoint details, and complete PGN game records.
 
 ## Model releases
